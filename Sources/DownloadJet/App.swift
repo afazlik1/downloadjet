@@ -216,6 +216,12 @@ struct DownloadSettingsView: View {
     var body: some View {
         Form {
             Section("Downloads") {
+                Picker("Download engine", selection: $store.engine) {
+                    Text("Native").tag(DownloadEngine.urlSession)
+                    Text("Python (partial resume)").tag(DownloadEngine.python)
+                }
+                Text("Python requires Python 3 on the app’s PATH. Changes apply to new transfers or when you pause and resume.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Default connections per file", selection: $store.connections) {
                     ForEach([1, 2, 4, 8], id: \.self) { Text("\($0)").tag($0) }
                 }

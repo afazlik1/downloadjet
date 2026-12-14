@@ -8,6 +8,21 @@ BENCHMARK = os.environ.get('DOWNLOADJET_BENCHMARK') == '1'
 LARGE = bytes(range(256)) * (256 * 1024) if BENCHMARK else PAYLOAD
 SMALL = bytes(range(256)) * (8 * 1024)
 TAIL_PAYLOAD = b''.join(hashlib.sha256(str(i).encode()).digest() * 2048 for i in range(144))
+class RepeatedPayload:
+    """Generate the benchmark pattern without allocating the entire file."""
+    block = bytes(range(256)) * 256
+
+    def __init__(self, size):
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, span):
+        start, end = span.start, span.stop
+        return (self.block * ((end - start + start % 256 + 65535) // 65536))[start % 256:start % 256 + end - start]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def setup(self):
@@ -16,6 +31,8 @@ class Handler(BaseHTTPRequestHandler):
     @property
     def payload(self):
         if self.path.startswith('/tail-'): return TAIL_PAYLOAD
+        large = re.match(r"/benchmark/(?:scale|latency|resume)-(128|512|1024|52224)-", self.path)
+        if large: return RepeatedPayload(int(large[1]) * 1024 * 1024)
         if self.path.startswith('/benchmark/large'): return LARGE
         if self.path.startswith('/benchmark/small') or self.path == '/small': return SMALL
         return PAYLOAD
@@ -54,21 +71,39 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ['/retry', '/retry-chunks', '/alwaysbusy', '/cancel-retry']:
             if self.path in ['/alwaysbusy', '/cancel-retry'] or count <= 2:
                 self.headers_for(503, 0); return
+        if self.path.startswith('/benchmark/latency-'):
+            time.sleep(.025)
         match = re.fullmatch(r'bytes=(\d+)-(\d+)', self.headers.get('Range', ''))
         if match and self.path not in ['/plain', '/retry', '/alwaysbusy', '/cancel-retry']:
             start, end = map(int, match.groups())
             if self.path == '/tail-backoff' and end == len(self.payload) - 1 and count == 1:
                 self.headers_for(503, 0); return
-            data = self.payload[start:end+1]
+            payload = self.payload
+            data = None if isinstance(payload, RepeatedPayload) else payload[start:end+1]
             invalid = self.path == '/bad' or (self.path == '/tail-invalid-backup' and count > 1 and end == len(self.payload) - 1)
             range_start = start + 1 if invalid else start
-            self.headers_for(206, len(data), f'bytes {range_start}-{end}/{len(self.payload)}')
+            self.headers_for(206, end - start + 1, f'bytes {range_start}-{end}/{len(self.payload)}')
         else:
-            data = self.payload
-            self.headers_for(200, len(data))
+            payload = self.payload
+            start, end = 0, len(payload) - 1
+            data = None if isinstance(payload, RepeatedPayload) else payload
+            self.headers_for(200, len(payload))
+        interrupted = (self.path.startswith('/benchmark/interrupted')
+                       and match and start % (4 * 1024 * 1024) == 0 and count == 1)
+        resume_drop = self.path.startswith('/benchmark/resume-128-') and match and start == 0 and count == 1
+        block_size = 256 * 1024 if isinstance(payload, RepeatedPayload) and len(payload) > 50 * 1024**3 else 65536
         try:
-            for offset in range(0, len(data), 65536):
-                self.wfile.write(data[offset:offset+65536])
+            for offset in range(0, end - start + 1, block_size):
+                block = payload[start + offset:min(end + 1, start + offset + block_size)] if data is None else data[offset:offset+65536]
+                self.wfile.write(block)
+                if resume_drop and offset + len(block) == 1024 * 1024:
+                    self.close_connection = True
+                    return
+                if self.path.startswith('/benchmark/interrupted'):
+                    time.sleep(.008)
+                    if interrupted and offset + 65536 >= len(data) * 3 // 4:
+                        self.close_connection = True
+                        return
                 if self.path == '/slow': time.sleep(.03)
                 if self.path.startswith('/tail-') and match and end == len(self.payload) - 1:
                     if self.path == '/tail-backoff': time.sleep(.02)

@@ -13,6 +13,13 @@ xcuserdata/
 .idea/
 .vscode/
 
+# Local working notes and Python bytecode
+/summary.md
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
 # Local agent configuration, credentials, signing material, and logs
 .agents/
 .codex/
@@ -31,7 +38,12 @@ logs/
 queue.json
 preferences.json
 Parts/
+Specs/
+manifest.json
+large.data
+large.json
 *.part
+*.partial
 *.resume
 *.resumeData
 *.tmp

@@ -16,6 +16,9 @@ for legacy_app in "$PWD/dist/IDM.app" "$PWD/dist/Current.app"; do
     fi
 done
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+# Ship the Python download engine inside the bundle.
+cp "$PWD/Sources/DownloadCore/download_engine.py" "$app/Contents/Resources/download_engine.py"
+chmod 755 "$app/Contents/Resources/download_engine.py"
 # Replace the executable by rename so an already-running process keeps its old inode.
 cp "$bin_dir/DownloadJet" "$app/Contents/MacOS/.DownloadJet.next"
 chmod 755 "$app/Contents/MacOS/.DownloadJet.next"
@@ -29,8 +32,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>DownloadJet</string>
 <key>CFBundleDisplayName</key><string>DownloadJet</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.7</string>
-<key>CFBundleVersion</key><string>10</string>
+<key>CFBundleShortVersionString</key><string>0.3.10</string>
+<key>CFBundleVersion</key><string>13</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>DownloadJetIcon</string>

@@ -5,6 +5,9 @@ final class DownloadCoreTests {
     var server: Process!
     var root: URL!
     var base: URL!
+    // The engine under test; set DOWNLOADJET_ENGINE=python to run the suite
+    // against the Python subprocess engine instead of URLSession.
+    static let engine: DownloadEngine = ProcessInfo.processInfo.environment["DOWNLOADJET_ENGINE"] == "python" ? .python : .urlSession
     func setUpWithError(benchmark: Bool = false) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -51,7 +54,7 @@ final class DownloadCoreTests {
         XCTAssertEqual(restored.first?.directory, item.directory)
         XCTAssertEqual(try AppStorage.prepare(in: applicationSupport), directory)
         let cache = directory.appendingPathComponent("Parts").appendingPathComponent(item.id.uuidString)
-        try await Transfer.run(item: item, cache: cache) { _, _ in }
+        try await Transfer.run(item: item, cache: cache, engine: DownloadCoreTests.engine) { _, _ in }
         XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertFalse(log.contains("bytes=0-4194303"))
@@ -127,7 +130,7 @@ final class DownloadCoreTests {
     func testParallelDownloadIsByteExact() async throws {
         let item = item("range")
         let network = NetworkByteCounter()
-        try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), receivedBytes: { network.add($0) }) { _, _ in }
+        try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), receivedBytes: { network.add($0) }, engine: DownloadCoreTests.engine) { _, _ in }
         XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         XCTAssertEqual(network.total, Int64(expected.count))
     }
@@ -135,21 +138,21 @@ final class DownloadCoreTests {
         for path in ["plain", "nohead"] {
             let item = item(path)
             let network = NetworkByteCounter()
-            try await Transfer.run(item: item, cache: root.appendingPathComponent(path), receivedBytes: { network.add($0) }) { _, _ in }
+            try await Transfer.run(item: item, cache: root.appendingPathComponent(path), receivedBytes: { network.add($0) }, engine: DownloadCoreTests.engine) { _, _ in }
             XCTAssertEqual(try Data(contentsOf: item.destination), expected)
             XCTAssertEqual(network.total, Int64(expected.count))
         }
     }
     func testInvalidRangeDoesNotPublishFile() async throws {
         let item = item("bad")
-        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache")) { _, _ in }; XCTFail("Expected rejection") } catch {}
+        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), engine: DownloadCoreTests.engine) { _, _ in }; XCTFail("Expected rejection") } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
     }
     func testDestinationIsNeverOverwritten() async throws {
         let item = item("range")
         try FileManager.default.createDirectory(at: item.directory, withIntermediateDirectories: true)
         try Data("keep me".utf8).write(to: item.destination)
-        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache")) { _, _ in }; XCTFail("Expected collision") } catch {}
+        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), engine: DownloadCoreTests.engine) { _, _ in }; XCTFail("Expected collision") } catch {}
         XCTAssertEqual(try String(contentsOf: item.destination, encoding: .utf8), "keep me")
     }
     func testResumeFromCompletedChunk() async throws {
@@ -159,11 +162,54 @@ final class DownloadCoreTests {
         try JSONSerialization.data(withJSONObject: manifest).write(to: cache.appendingPathComponent("manifest.json"))
         try expected.prefix(4 * 1024 * 1024).write(to: cache.appendingPathComponent("0.part"))
         let network = NetworkByteCounter()
-        try await Transfer.run(item: item, cache: cache, receivedBytes: { network.add($0) }) { _, _ in }
+        try await Transfer.run(item: item, cache: cache, receivedBytes: { network.add($0) }, engine: DownloadCoreTests.engine) { _, _ in }
         XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         XCTAssertEqual(network.total, Int64(expected.count - 4 * 1024 * 1024))
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertFalse(log.contains("bytes=0-4194303"))
+    }
+    func testPythonPartialRangeSurvivesRelaunch() async throws {
+        let item = item("benchmark/interrupted-relaunch")
+        let cache = root.appendingPathComponent("cache")
+        do {
+            try await Transfer.run(item: item, cache: cache, connections: 1,
+                                   retryPolicy: RetryPolicy(maxRetries: 0),
+                                   progress: { _, _ in }, engine: .python)
+            XCTFail("Expected the first connection to drop")
+        } catch is PythonTransferError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
+        let partial = try Data(contentsOf: cache.appendingPathComponent("0.partial"))
+        XCTAssertEqual(partial, Data(expected.prefix(3 * 1024 * 1024)))
+        let network = NetworkByteCounter()
+        try await Transfer.run(item: item, cache: cache, connections: 1,
+                               retryPolicy: RetryPolicy(baseDelay: 0.01),
+                               receivedBytes: { network.add($0) },
+                               progress: { _, _ in }, engine: .python)
+        XCTAssertEqual(try Data(contentsOf: item.destination), expected)
+        XCTAssertEqual(network.total, Int64(expected.count - partial.count))
+    }
+    func testPythonLargeFileResume() async throws {
+        let item = item("benchmark/resume-128-file")
+        let cache = root.appendingPathComponent("cache")
+        do {
+            try await Transfer.run(item: item, cache: cache, connections: 1,
+                                   retryPolicy: RetryPolicy(maxRetries: 0),
+                                   progress: { _, _ in }, engine: .python)
+            XCTFail("Expected connection drop")
+        } catch is PythonTransferError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
+
+        let network = NetworkByteCounter()
+        try await Transfer.run(item: item, cache: cache, connections: 1,
+                               receivedBytes: { network.add($0) },
+                               progress: { _, _ in }, engine: .python)
+        let received = try Data(contentsOf: item.destination, options: .mappedIfSafe)
+        let block = Data((0..<(1024 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        XCTAssertEqual(received.count, 128 * block.count)
+        for offset in stride(from: 0, to: received.count, by: block.count) {
+            XCTAssertEqual(received[offset..<(offset + block.count)], block)
+        }
+        XCTAssertEqual(network.total, Int64(127 * block.count))
     }
     func testChangedValidatorDiscardsCachedChunks() async throws {
         let item = item("range"), cache = root.appendingPathComponent("cache")
@@ -171,14 +217,14 @@ final class DownloadCoreTests {
         let manifest: [String: Any] = ["url": item.url.absoluteString, "length": 9 * 1024 * 1024, "validator": "old-version", "chunkSize": 4 * 1024 * 1024]
         try JSONSerialization.data(withJSONObject: manifest).write(to: cache.appendingPathComponent("manifest.json"))
         try Data(repeating: 42, count: 4 * 1024 * 1024).write(to: cache.appendingPathComponent("0.part"))
-        try await Transfer.run(item: item, cache: cache) { _, _ in }
+        try await Transfer.run(item: item, cache: cache, engine: DownloadCoreTests.engine) { _, _ in }
         XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertTrue(log.contains("bytes=0-"))
     }
     func testHTTPFailureDoesNotPublishFile() async throws {
         let item = item("missing")
-        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache")) { _, _ in }; XCTFail("Expected HTTP error") } catch {}
+        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), engine: DownloadCoreTests.engine) { _, _ in }; XCTFail("Expected HTTP error") } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
     }
     func testRecoveryPolicy() throws {
@@ -204,21 +250,21 @@ final class DownloadCoreTests {
     func testTemporaryFailuresRecover() async throws {
         for path in ["retry", "retry-chunks"] {
             let item = item(path)
-            try await Transfer.run(item: item, cache: root.appendingPathComponent(path), retryPolicy: RetryPolicy(maxRetries: 3, baseDelay: 0.01, maxDelay: 0.02)) { _, _ in }
+            try await Transfer.run(item: item, cache: root.appendingPathComponent(path), retryPolicy: RetryPolicy(maxRetries: 3, baseDelay: 0.01, maxDelay: 0.02), engine: DownloadCoreTests.engine) { _, _ in }
             XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         }
     }
     func testRetryBudgetAndCancellation() async throws {
         let item = item("alwaysbusy")
         do {
-            try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), retryPolicy: RetryPolicy(maxRetries: 2, baseDelay: 0.01, maxDelay: 0.02)) { _, _ in }
+            try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), retryPolicy: RetryPolicy(maxRetries: 2, baseDelay: 0.01, maxDelay: 0.02), engine: DownloadCoreTests.engine) { _, _ in }
             XCTFail("Expected exhausted retry budget")
         } catch { XCTAssertEqual((error as? HTTPStatusError)?.status, 503) }
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertEqual(log.components(separatedBy: "/alwaysbusy full").count - 1, 3)
         let cancelling = self.item("cancel-retry")
         let task = Task {
-            try await Transfer.run(item: cancelling, cache: root.appendingPathComponent("cancel"), retryPolicy: RetryPolicy(baseDelay: 10)) { _, _ in }
+            try await Transfer.run(item: cancelling, cache: root.appendingPathComponent("cancel"), retryPolicy: RetryPolicy(baseDelay: 10), engine: DownloadCoreTests.engine) { _, _ in }
         }
         try await Task.sleep(nanoseconds: 150_000_000)
         task.cancel()
@@ -231,7 +277,7 @@ final class DownloadCoreTests {
         XCTAssertEqual(Transfer.chunkSize(length: 1, connections: 8), 256 * 1024)
         XCTAssertTrue(Transfer.chunkSize(length: Int64.max, connections: 8) <= 4 * 1024 * 1024)
         let item = item("small")
-        try await Transfer.run(item: item, cache: root.appendingPathComponent("small-cache"), connections: 4) { _, _ in }
+        try await Transfer.run(item: item, cache: root.appendingPathComponent("small-cache"), connections: 4, engine: DownloadCoreTests.engine) { _, _ in }
         XCTAssertEqual(try Data(contentsOf: item.destination), Data(expected.prefix(2 * 1024 * 1024)))
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertEqual(log.split(separator: "\n").filter { $0.hasPrefix("/small bytes=") }.count, 4)
@@ -239,7 +285,7 @@ final class DownloadCoreTests {
     func testConnectionLimitsAndReuse() async throws {
         for workers in [1, 2, 4, 8] {
             let item = item("workers-\(workers)")
-            try await Transfer.run(item: item, cache: root.appendingPathComponent("workers-cache"), connections: workers) { _, _ in }
+            try await Transfer.run(item: item, cache: root.appendingPathComponent("workers-cache"), connections: workers, engine: DownloadCoreTests.engine) { _, _ in }
             XCTAssertEqual(try Data(contentsOf: item.destination), expected)
             let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
             let rows = log.split(separator: "\n").filter { $0.hasPrefix("/workers-\(workers) bytes=") }
@@ -259,7 +305,7 @@ final class DownloadCoreTests {
     func testSlowTailRecoveryAndProgress() async throws {
         let item = item("tail-straggler"), recorder = TransferRecorder()
         let start = ProcessInfo.processInfo.systemUptime
-        try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), phase: { await recorder.phase($0) }) { received, total in await recorder.progress(received, total) }
+        try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), phase: { await recorder.phase($0) }, engine: DownloadCoreTests.engine) { received, total in await recorder.progress(received, total) }
         XCTAssertTrue(ProcessInfo.processInfo.systemUptime - start < 2)
         XCTAssertEqual(try Data(contentsOf: item.destination), tailExpected)
         let events = await recorder.snapshot()
@@ -280,7 +326,7 @@ final class DownloadCoreTests {
         let source = tailExpected
         try source.prefix(4 * 1024 * 1024).write(to: cache.appendingPathComponent("0.part"))
         try source.subdata(in: (4 * 1024 * 1024)..<(8 * 1024 * 1024)).write(to: cache.appendingPathComponent("1.part"))
-        try await Transfer.run(item: item, cache: cache, connections: 2, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1)) { _, _ in }
+        try await Transfer.run(item: item, cache: cache, connections: 2, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), engine: DownloadCoreTests.engine) { _, _ in }
         XCTAssertEqual(try Data(contentsOf: item.destination), source)
         let rows = try requestRows("tail-resumed")
         XCTAssertEqual(rows.count, 2)
@@ -291,7 +337,7 @@ final class DownloadCoreTests {
         let (events, continuation) = AsyncStream<TransferPhase>.makeStream()
         let task = Task {
             defer { continuation.finish() }
-            try await Transfer.run(item: item, cache: cache, connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), phase: { continuation.yield($0) }) { _, _ in }
+            try await Transfer.run(item: item, cache: cache, connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), phase: { continuation.yield($0) }, engine: DownloadCoreTests.engine) { _, _ in }
         }
         for await phase in events {
             if phase == .recoveringSlowRange { task.cancel(); break }
@@ -301,29 +347,29 @@ final class DownloadCoreTests {
         XCTAssertTrue(ProcessInfo.processInfo.systemUptime - start < 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
         let retained = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
-        XCTAssertTrue(retained.allSatisfy { $0.pathExtension == "part" || $0.lastPathComponent == "manifest.json" })
+        XCTAssertTrue(retained.allSatisfy { $0.pathExtension == "part" || $0.lastPathComponent == "manifest.json" || (DownloadCoreTests.engine == .python && $0.pathExtension == "partial" && !$0.lastPathComponent.hasPrefix(".")) })
         XCTAssertTrue(retained.contains { $0.pathExtension == "part" })
     }
     func testInvalidTailBackupRejected() async throws {
         let item = item("tail-invalid-backup"), cache = root.appendingPathComponent("cache")
         do {
-            try await Transfer.run(item: item, cache: cache, connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1)) { _, _ in }
+            try await Transfer.run(item: item, cache: cache, connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), engine: DownloadCoreTests.engine) { _, _ in }
             XCTFail("Malformed backup must not be accepted")
         } catch { XCTAssertTrue(error is DownloadError) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
         let retained = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
-        XCTAssertTrue(retained.allSatisfy { $0.pathExtension == "part" || $0.lastPathComponent == "manifest.json" })
+        XCTAssertTrue(retained.allSatisfy { $0.pathExtension == "part" || $0.lastPathComponent == "manifest.json" || (DownloadCoreTests.engine == .python && $0.pathExtension == "partial" && !$0.lastPathComponent.hasPrefix(".")) })
     }
     func testSingleConnectionAndRetryAfterRespected() async throws {
         let serial = item("tail-serial")
-        try await Transfer.run(item: serial, cache: root.appendingPathComponent("serial"), connections: 1, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.05)) { _, _ in }
+        try await Transfer.run(item: serial, cache: root.appendingPathComponent("serial"), connections: 1, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.05), engine: DownloadCoreTests.engine) { _, _ in }
         XCTAssertEqual(try Data(contentsOf: serial.destination), tailExpected)
         let rows = try requestRows("tail-serial")
         XCTAssertEqual(rows.count, 3)
         XCTAssertTrue(rows.allSatisfy { activeCount($0) == 1 })
         let limited = item("tail-backoff"), recorder = TransferRecorder()
         let start = ProcessInfo.processInfo.systemUptime
-        try await Transfer.run(item: limited, cache: root.appendingPathComponent("backoff"), connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.05), phase: { await recorder.phase($0) }) { _, _ in }
+        try await Transfer.run(item: limited, cache: root.appendingPathComponent("backoff"), connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.05), phase: { await recorder.phase($0) }, engine: DownloadCoreTests.engine) { _, _ in }
         XCTAssertTrue(ProcessInfo.processInfo.systemUptime - start >= 1)
         XCTAssertEqual(try Data(contentsOf: limited.destination), tailExpected)
         let limitedRows = try requestRows("tail-backoff").filter { $0.contains("-9437183 ") }
@@ -340,7 +386,7 @@ final class DownloadCoreTests {
     }
     func testCancellationDoesNotPublishFile() async throws {
         let item = item("slow"), cache = root.appendingPathComponent("cache")
-        let task = Task { try await Transfer.run(item: item, cache: cache) { _, _ in } }
+        let task = Task { try await Transfer.run(item: item, cache: cache, engine: DownloadCoreTests.engine) { _, _ in } }
         try await Task.sleep(nanoseconds: 120_000_000); task.cancel()
         do { try await task.value; XCTFail("Expected cancellation") } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
@@ -391,7 +437,15 @@ private func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T) 
         try reset(); try await suite.testTailCancellationAndCleanup(); print("PASS cancellation and cleanup of both tail attempts")
         try reset(); try await suite.testInvalidTailBackupRejected(); print("PASS malformed tail backup rejection")
         try reset(); try await suite.testSingleConnectionAndRetryAfterRespected(); print("PASS single-connection limits and Retry-After during tail recovery")
-        print("All 26 checks passed.")
+        if DownloadCoreTests.engine == .python {
+            try reset()
+            try await suite.testPythonPartialRangeSurvivesRelaunch()
+            print("PASS Python resumes partial ranges after a subprocess restart")
+            try reset()
+            try await suite.testPythonLargeFileResume()
+            print("PASS Python resumes direct-write offsets for large files")
+        }
+        print("All core checks passed.")
     }
 }
 
@@ -403,7 +457,7 @@ private actor TransferRecorder {
     func snapshot() -> (phases: [TransferPhase], progress: [(Int64, Int64)]) { (phases, progress) }
 }
 
-private final class NetworkByteCounter: @unchecked Sendable {
+final class NetworkByteCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var bytes: Int64 = 0
     func add(_ count: Int64) { lock.lock(); bytes += count; lock.unlock() }

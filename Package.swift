@@ -8,7 +8,7 @@ let package = Package(
         .executable(name: "DownloadJet", targets: ["DownloadJet"])
     ],
     targets: [
-        .target(name: "DownloadCore"),
+        .target(name: "DownloadCore", exclude: ["download_engine.py"]),
         .executableTarget(
             name: "DownloadJet",
             dependencies: ["DownloadCore"]

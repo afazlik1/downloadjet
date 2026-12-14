@@ -24,7 +24,7 @@ The app is ad-hoc signed and built for the current machine's architecture. Publi
 - HTTP and HTTPS downloads with up to two files active at once.
 - Configurable 1, 2, 4, or 8 range workers per file, with saved exact-host overrides.
 - Shared network sessions for connection reuse, adaptive 256 KiB–4 MiB ranges, and coalesced progress updates.
-- Pause/resume and saved queues across launches. Compatible completed chunks are retained when the server supports ranges and provides a strong ETag or Last-Modified validator. Incomplete chunks restart; servers without safe range support restart the file.
+- Pause/resume and saved queues across launches. Compatible completed chunks are retained when the server supports ranges and provides a strong ETag or Last-Modified validator. The Python engine can resume validated incomplete ranges. The native engine restarts incomplete chunks, and both engines restart files when safe range resume is unavailable.
 - Validated range boundaries and lengths, If-Range checks, and destination collision protection.
 - Bounded automatic retries for temporary network failures and HTTP 408/429/500/502/503/504, with exponential backoff and Retry-After support capped at five minutes.
 - Slow final-range recovery using an idle worker and at most one backup per range. The first fully validated copy wins; the other is cancelled. One-worker limits and requests in retry backoff are respected.
@@ -33,6 +33,10 @@ The app is ad-hoc signed and built for the current machine's architecture. Publi
 - **Download Later** saves links without starting any requests. Saved links persist across launches in the Download Later section; use **Start Download** on a row or its context menu to start one. Resume All leaves these links stopped.
 
 Use **Cmd+N** to add links, then choose **Download Now**, **Download Later**, or enable scheduling and choose **Schedule**. Download Later saves links for manual starting without a scheduled time. Settings controls connection defaults, retries, and per-host worker limits. Rules match the original URL's exact hostname and apply per file, including after redirects; they do not cap the combined connections of multiple files. Pause and resume a transfer to apply changed settings.
+
+To try partial-range recovery, open **DownloadJet → Settings → Download engine** and choose **Python (partial resume)**. Python 3 must be available on the app’s PATH. New transfers and manually resumed transfers use the selected engine. The native engine is the default. On eligible files larger than 64 MiB, Python uses 16 MiB ranges and writes directly to a resumable staging file. New downloads above 50 GiB use 256 MiB ranges and periodically save durable progress. Existing chunk layouts continue using their original ranges.
+
+Compare both engines on the same local fixtures with `./scripts/check-core.sh --benchmark` and `DOWNLOADJET_BENCHMARK_ENGINE=python ./scripts/check-core.sh --benchmark`. Add `--large-files` to test 128 MiB, 512 MiB, and 1 GiB. Add `--very-large-file` for a single 51 GiB run with streaming SHA-256 verification and temporary disk use. Add `--range-latency` to simulate a 25 ms response delay per GET. Run the Python correctness suite with `DOWNLOADJET_ENGINE=python ./scripts/check-core.sh`.
 
 ## Data and privacy
 

@@ -10,11 +10,12 @@ import DownloadCore
     @Published private(set) var totalSpeed: Double = 0
     @Published private(set) var speedHistory: [DownloadSpeedSample] = []
     @Published var connections = 4 { didSet { savePreferences() } }
+    @Published var engine = DownloadEngine.preferred { didSet { savePreferences() } }
     @Published var maxRetries = 3 { didSet { savePreferences() } }
     @Published var hostRules: [HostConnectionRule] = [] { didSet { savePreferences() } }
     @Published var recoveryMessages: [UUID: String] = [:]
     @Published var phases: [UUID: TransferPhase] = [:]
-    private struct Preferences: Codable { var connections: Int; var maxRetries: Int; var hostRules: [HostConnectionRule] }
+    private struct Preferences: Codable { var connections: Int; var maxRetries: Int; var hostRules: [HostConnectionRule]; var engine: DownloadEngine? }
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var tokens: [UUID: UUID] = [:]
     private let networkBytes = ReceivedByteCounter()
@@ -32,6 +33,7 @@ import DownloadCore
             if FileManager.default.fileExists(atPath: settings.path) {
                 let saved = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: settings))
                 connections = min(8, max(1, saved.connections)); maxRetries = min(5, max(0, saved.maxRetries)); hostRules = saved.hostRules
+                if ProcessInfo.processInfo.environment["DOWNLOADJET_ENGINE"] == nil { engine = saved.engine ?? engine }
             }
             let file = support.appendingPathComponent("queue.json")
             if FileManager.default.fileExists(atPath: file.path) {
@@ -58,7 +60,7 @@ import DownloadCore
     }
     private func savePreferences() {
         guard storageReady else { return }
-        do { try JSONEncoder().encode(Preferences(connections: connections, maxRetries: maxRetries, hostRules: hostRules)).write(to: support.appendingPathComponent("preferences.json"), options: .atomic) }
+        do { try JSONEncoder().encode(Preferences(connections: connections, maxRetries: maxRetries, hostRules: hostRules, engine: engine)).write(to: support.appendingPathComponent("preferences.json"), options: .atomic) }
         catch { message = "Could not save settings: \(error.localizedDescription)" }
     }
     func setHostRule(host: String, connections: Int) throws {
@@ -97,6 +99,7 @@ import DownloadCore
         let item = items[index], token = UUID()
         let connections = HostConnectionRule.resolve(url: item.url, defaultConnections: connections, rules: hostRules)
         let retryPolicy = RetryPolicy(maxRetries: maxRetries)
+        let engine = engine
         tokens[id] = token
         let networkBytes = networkBytes
         let cache = support.appendingPathComponent("Parts").appendingPathComponent(id.uuidString)
@@ -110,7 +113,7 @@ import DownloadCore
                     await reportRecovery(id, token: token, attempt: attempt, delay: delay)
                 }, progress: { [self] received, total in
                     await update(id, token: token, received: received, total: total)
-                })
+                }, engine: engine)
                 if tokens[id] == token, let i = items.firstIndex(where: { $0.id == id }) { items[i].status = .completed }
             } catch {
                 if tokens[id] == token, let i = items.firstIndex(where: { $0.id == id }) {
