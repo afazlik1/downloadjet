@@ -37,7 +37,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith('/benchmark/small') or self.path == '/small': return SMALL
         return PAYLOAD
     def log_message(self, *args): pass
+    def redirect(self):
+        if self.path not in ("/redirect", "/redirect-mismatch"):
+            return False
+        self.send_response(302)
+        self.send_header("Location", "/range" if self.command == "HEAD" or self.path == "/redirect" else "/redirect-other")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def do_HEAD(self):
+        if self.redirect(): return
         with open(sys.argv[1], 'a') as log:
             log.write('HEAD ' + self.path + ' connection=' + str(self.client_address[1]) + '\n')
         if self.path == '/nohead':
@@ -53,6 +63,7 @@ class Handler(BaseHTTPRequestHandler):
         if content_range: self.send_header('Content-Range', content_range)
         self.end_headers()
     def do_GET(self):
+        if self.redirect(): return
         with LOCK:
             ACTIVE[self.path] = ACTIVE.get(self.path, 0) + 1
             active = ACTIVE[self.path]

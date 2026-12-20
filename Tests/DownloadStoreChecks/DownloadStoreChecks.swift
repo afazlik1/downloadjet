@@ -65,12 +65,18 @@ import DownloadCore
         precondition(restored.speedHistory.count <= DownloadSpeedHistory.sampleLimit)
         print("PASS live network speed updates from received bytes and drops to zero while idle")
 
-        restored.remove(restored.items[1].id)
+        let waiting = restored.items[1]
+        let staging = waiting.directory.appendingPathComponent(".downloadjet-\(waiting.id.uuidString).data")
+        try Data("partial data".utf8).write(to: staging)
+        restored.remove(waiting.id)
+        precondition(!fm.fileExists(atPath: staging.path))
+        precondition(fm.fileExists(atPath: first.destination.path))
+        print("PASS removing an unfinished download deletes destination staging and retains completed output")
         restored.shutdown()
         let final = DownloadStore(applicationSupport: applicationSupport, automaticallySchedule: false)
         precondition(final.items.count == 1 && final.items[0].status == .completed)
         final.shutdown()
         print("PASS removing a saved link persists without starting it")
-        print("All 5 download-store checks passed.")
+        print("All 6 download-store checks passed.")
     }
 }

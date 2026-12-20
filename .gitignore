@@ -41,6 +41,7 @@ Parts/
 Specs/
 manifest.json
 large.data
+.downloadjet-*.data
 large.json
 *.part
 *.partial

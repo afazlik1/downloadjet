@@ -29,7 +29,21 @@ public struct DownloadItem: Identifiable, Codable, Sendable {
     }
     public static func safeFilename(_ value: String) -> String {
         let clean = value.components(separatedBy: CharacterSet(charactersIn: "/\\:").union(.controlCharacters)).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
-        return clean.isEmpty || clean == "." || clean == ".." ? "download" : String(clean.prefix(180))
+        guard !clean.isEmpty, clean != ".", clean != ".." else { return "download" }
+        // Truncate by UTF-8 bytes, never splitting a multi-byte character, so
+        // multi-byte names plus a collision suffix stay within filesystem limits.
+        let limit = 180
+        let bytes = Array(clean.utf8)
+        var cut = 0
+        while cut < bytes.count {
+            var end = cut + 1
+            // Extend over UTF-8 continuation bytes (10xxxxxx) to the next character.
+            while end < bytes.count && (bytes[end] & 0xC0) == 0x80 { end += 1 }
+            if end > limit { break }
+            cut = end
+        }
+        let truncated = String(decoding: bytes[0..<cut], as: UTF8.self)
+        return truncated.isEmpty ? "download" : truncated
     }
     public static func parseURLs(_ text: String) throws -> [URL] {
         let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }

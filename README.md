@@ -34,7 +34,7 @@ The app is ad-hoc signed and built for the current machine's architecture. Publi
 
 Use **Cmd+N** to add links, then choose **Download Now**, **Download Later**, or enable scheduling and choose **Schedule**. Download Later saves links for manual starting without a scheduled time. Settings controls connection defaults, retries, and per-host worker limits. Rules match the original URL's exact hostname and apply per file, including after redirects; they do not cap the combined connections of multiple files. Pause and resume a transfer to apply changed settings.
 
-To try partial-range recovery, open **DownloadJet → Settings → Download engine** and choose **Python (partial resume)**. Python 3 must be available on the app’s PATH. New transfers and manually resumed transfers use the selected engine. The native engine is the default. On eligible files larger than 64 MiB, Python uses 16 MiB ranges and writes directly to a resumable staging file. New downloads above 50 GiB use 256 MiB ranges and periodically save durable progress. Existing chunk layouts continue using their original ranges.
+To try partial-range recovery, open **DownloadJet → Settings → Download engine** and choose **Python (partial resume)**. Python 3 must be available on the app’s PATH. New transfers and manually resumed transfers use the selected engine. The native engine is the default. On eligible files larger than 64 MiB, Python uses 16 MiB ranges and writes directly to a resumable staging file in the destination folder. Existing resumable files in the application cache are reused, even when the destination is on a different volume. New downloads above 50 GiB use 256 MiB ranges and periodically save durable progress. Existing chunk layouts continue using their original ranges.
 
 Compare both engines on the same local fixtures with `./scripts/check-core.sh --benchmark` and `DOWNLOADJET_BENCHMARK_ENGINE=python ./scripts/check-core.sh --benchmark`. Add `--large-files` to test 128 MiB, 512 MiB, and 1 GiB. Add `--very-large-file` for a single 51 GiB run with streaming SHA-256 verification and temporary disk use. Add `--range-latency` to simulate a 25 ms response delay per GET. Run the Python correctness suite with `DOWNLOADJET_ENGINE=python ./scripts/check-core.sh`.
 
@@ -62,9 +62,9 @@ Python 3 must be available on `PATH` for the local HTTP fixture.
 ./scripts/check-core.sh --tail-benchmark
 ```
 
-The standalone check executable works with Command Line Tools and does not require XCTest. Its 26 check groups cover storage migration and preservation, exact file integrity, saved-chunk resume, unsupported HEAD, malformed responses, collisions, cancellation, retries/backoff, worker limits, connection reuse, adaptive ranges, and slow-tail recovery/cleanup.
+The standalone check executable works with Command Line Tools and does not require XCTest. Its core checks cover storage migration and preservation, exact file integrity, saved-chunk resume, unsupported HEAD, malformed responses, collisions, cancellation, retries/backoff, worker limits, connection reuse, adaptive ranges, and slow-tail recovery/cleanup.
 
-The default check command also compiles the app's real download store into an isolated harness. Five additional checks verify that saved links make no requests, survive relaunch and queue controls, start individually with exact file bytes, can be removed without downloading, and report live network speed with idle decay.
+The default check command also compiles the app's real download store into an isolated harness. Six additional checks verify that saved links make no requests, survive relaunch and queue controls, start individually with exact file bytes, can be removed without downloading, clean up destination staging files, and report live network speed with idle decay. The Python suite also verifies legacy checkpoint migration.
 
 [Benchmark results and conditions](docs/benchmarks/README.md) include simulated connection-limited workloads. The [slow-tail regression](docs/benchmarks/tail/README.md) reproduces one slow final request. These local measurements are not Internet speed guarantees.
 

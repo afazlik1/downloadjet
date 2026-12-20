@@ -83,12 +83,15 @@ private final class Request: NSObject, URLSessionDownloadDelegate, @unchecked Se
     }
 }
 
-private struct Manifest: Codable, Equatable {
-    var url: URL
-    var length: Int64
-    var validator: String?
-    var chunkSize: Int64
-    var resolvedURL: URL? = nil
+public struct Manifest: Codable, Equatable {
+    public var url: URL
+    public var length: Int64
+    public var validator: String?
+    public var chunkSize: Int64
+    public var resolvedURL: URL? = nil
+    public init(url: URL, length: Int64, validator: String?, chunkSize: Int64, resolvedURL: URL? = nil) {
+        self.url = url; self.length = length; self.validator = validator; self.chunkSize = chunkSize; self.resolvedURL = resolvedURL
+    }
 }
 private actor ProgressCounter {
     var values: [Int: Int64] = [:]
@@ -223,7 +226,7 @@ public enum Transfer {
             } catch { try? FileManager.default.removeItem(at: output); throw error }
         }
     }
-    private static func downloadRanges(item: DownloadItem, cache: URL, ranges: [ClosedRange<Int64>], pending: [Int], pool: TransferSession, connections: Int, validator: String?, length: Int64, counter: ProgressCounter, retryPolicy: RetryPolicy, tailRecovery: TailRecoveryPolicy, receivedBytes: @escaping @Sendable (Int64) -> Void, phase: @escaping @Sendable (TransferPhase) async -> Void, retrying: @escaping @Sendable (Int, TimeInterval) async -> Void) async throws {
+    private static func downloadRanges(item: DownloadItem, resolvedURL: URL, cache: URL, ranges: [ClosedRange<Int64>], pending: [Int], pool: TransferSession, connections: Int, validator: String?, length: Int64, counter: ProgressCounter, retryPolicy: RetryPolicy, tailRecovery: TailRecoveryPolicy, receivedBytes: @escaping @Sendable (Int64) -> Void, phase: @escaping @Sendable (TransferPhase) async -> Void, retrying: @escaping @Sendable (Int, TimeInterval) async -> Void) async throws {
         let fm = FileManager.default
         let workers = min(8, max(1, connections))
         let eligibility = TailEligibility()
@@ -260,9 +263,15 @@ public enum Transfer {
                                 await counter.update(index, min(bytes, range.upperBound - range.lowerBound + 1))
                             }
                         }
-                        guard response.statusCode == 206,
+                        guard response.statusCode == 206, response.url == resolvedURL,
                               response.value(forHTTPHeaderField: "Content-Range") == "bytes \(range.lowerBound)-\(range.upperBound)/\(length)",
                               (try fm.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value == range.upperBound - range.lowerBound + 1 else { throw DownloadError.invalidResponse }
+                        if let validator {
+                            let header = validator.hasPrefix("\"") ? "ETag" : "Last-Modified"
+                            if let actual = response.value(forHTTPHeaderField: header), actual != validator {
+                                throw DownloadError.changedResource
+                            }
+                        }
                         try Task.checkCancellation()
                         return .finished(id, .success(file))
                     } catch { return .finished(id, .failure(error)) }
@@ -456,6 +465,21 @@ public enum Transfer {
         guard length > 0, chunkSize > 0 else { return [] }
         return stride(from: Int64(0), to: length, by: Int(chunkSize)).map { $0...min(length - 1, $0 + chunkSize - 1) }
     }
+    // Decides whether a saved layout can be resumed. A saved manifest is reused
+    // only when it describes the same resource at the same resolved URL, so a
+    // redirect-resolved download keeps its completed chunks instead of being
+    // discarded on the next run. Otherwise a fresh layout is recorded, including
+    // the resolved URL so later resumes can match it.
+    public static func reusableManifest(previous: Manifest?, requestedURL: URL, resolvedURL: URL, length: Int64, validator: String?, connections: Int) -> Manifest {
+        var manifest = Manifest(url: requestedURL, length: length, validator: validator, chunkSize: chunkSize(length: length, connections: connections))
+        if resolvedURL != requestedURL { manifest.resolvedURL = resolvedURL }
+        if let previous, previous.url == requestedURL, previous.length == length, previous.validator == validator,
+           (previous.resolvedURL ?? previous.url) == resolvedURL,
+           previous.chunkSize >= 256 * 1024, previous.chunkSize <= 4 * 1024 * 1024 {
+            manifest = previous
+        }
+        return manifest
+    }
     public static func run(item: DownloadItem, cache: URL, connections: Int = 4, tailRecovery: TailRecoveryPolicy = TailRecoveryPolicy(), phase: @escaping @Sendable (TransferPhase) async -> Void = { _ in }, retryPolicy: RetryPolicy = RetryPolicy(), receivedBytes: @escaping @Sendable (Int64) -> Void = { _ in }, retrying: @escaping @Sendable (Int, TimeInterval) async -> Void = { _, _ in }, progress: @escaping @Sendable (Int64, Int64) async -> Void, engine: DownloadEngine = .preferred) async throws {
         if engine == .python {
             try await runPython(item: item, cache: cache, connections: connections, tailRecovery: tailRecovery, phase: phase, retryPolicy: retryPolicy, receivedBytes: receivedBytes, retrying: retrying, progress: progress)
@@ -486,12 +510,12 @@ public enum Transfer {
         if ranged {
             let manifestURL = cache.appendingPathComponent("manifest.json")
             let previous = (try? Data(contentsOf: manifestURL)).flatMap { try? JSONDecoder().decode(Manifest.self, from: $0) }
-            var manifest = Manifest(url: item.url, length: length, validator: validator, chunkSize: chunkSize(length: length, connections: connections))
-            // Retain the old layout for compatible resumed downloads, including 0.2's 4 MiB parts.
-            if let previous, previous.resolvedURL == nil, previous.url == item.url, previous.length == length, previous.validator == validator,
-               previous.chunkSize >= 256 * 1024, previous.chunkSize <= 4 * 1024 * 1024 {
-                manifest = previous
-            }
+            // The HEAD response's URL is the redirect-resolved destination. A saved
+            // layout is reusable when it matches that resolved URL, so redirects no
+            // longer discard completed chunks (matching the Python engine's rule).
+            let current = http.url ?? item.url
+            let manifest = Self.reusableManifest(previous: previous, requestedURL: item.url, resolvedURL: current,
+                                                length: length, validator: validator, connections: connections)
             if previous != manifest {
                 try fm.removeItem(at: cache); try fm.createDirectory(at: cache, withIntermediateDirectories: true)
             }
@@ -505,7 +529,7 @@ public enum Transfer {
                 if size == range.upperBound - range.lowerBound + 1 { await counter.update(index, size!) }
                 else { try? fm.removeItem(at: path); pending.append(index) }
             }
-            try await downloadRanges(item: item, cache: cache, ranges: ranges, pending: pending, pool: pool, connections: connections, validator: validator, length: length, counter: counter, retryPolicy: retryPolicy, tailRecovery: tailRecovery, receivedBytes: receivedBytes, phase: phase, retrying: retrying)
+            try await downloadRanges(item: item, resolvedURL: current, cache: cache, ranges: ranges, pending: pending, pool: pool, connections: connections, validator: validator, length: length, counter: counter, retryPolicy: retryPolicy, tailRecovery: tailRecovery, receivedBytes: receivedBytes, phase: phase, retrying: retrying)
             try Task.checkCancellation()
             await phase(.assembling)
             let assembled = item.directory.appendingPathComponent(".downloadjet-\(item.id).tmp")

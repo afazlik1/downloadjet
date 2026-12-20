@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Core checks (native engine)
+        run: ./scripts/check-core.sh
+      - name: Core checks (Python engine)
+        run: DOWNLOADJET_ENGINE=python ./scripts/check-core.sh

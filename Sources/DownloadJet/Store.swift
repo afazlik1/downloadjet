@@ -155,8 +155,20 @@ import DownloadCore
     }
     func remove(_ id: UUID) {
         guard tasks[id] == nil else { pause(id); return }
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let item = items[index]
+        let cache = support.appendingPathComponent("Parts").appendingPathComponent(id.uuidString)
+        let staging = item.directory.appendingPathComponent(".downloadjet-\(id.uuidString).data")
+        do {
+            for file in [staging, cache] {
+                do { try FileManager.default.removeItem(at: file) }
+                catch let error as CocoaError where error.code == .fileNoSuchFile { continue }
+            }
+        } catch {
+            message = "Could not remove download data: \(error.localizedDescription)"
+            return
+        }
         items.removeAll { $0.id == id }
-        try? FileManager.default.removeItem(at: support.appendingPathComponent("Parts").appendingPathComponent(id.uuidString))
         save()
     }
     func shutdown() { queueRunning = false; for id in Array(tasks.keys) { pause(id) }; save() }

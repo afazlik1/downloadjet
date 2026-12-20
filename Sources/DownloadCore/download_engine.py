@@ -21,6 +21,7 @@ Progress and events are written to stdout as JSON lines; the process exits 0
 on success, 1 on failure, 130 when cancelled.
 """
 import errno
+import stat
 import http.client
 import json
 import math
@@ -482,8 +483,9 @@ class Progress:
 
     def report_locked(self, force=False):
         now = time.monotonic()
-        if self.received >= self.total:
+        if self.total > 0 and self.received >= self.total:
             force = True
+        # Throttle every path, including unknown-length downloads where total is 0.
         if not force and now - self.last_report < 0.1:
             return
         self.last_report = now
@@ -531,15 +533,7 @@ def fetch_range(url, resolved_url, validator, length, span, staging, progress, e
         response = open_response(url, {"Range": f"bytes={start + offset}-{end}",
                                        "If-Range": validator})
         finished = threading.Event()
-
-        def watch():
-            while not finished.wait(0.05):
-                if stop.is_set() or _cancelled.is_set():
-                    response.abort()
-                    return
-
-        watchdog = threading.Thread(target=watch, daemon=True)
-        watchdog.start()
+        watchdog = _start_watchdog(response, finished, stop)
         complete = False
         try:
             if (response.url != resolved_url or response.status != 206
@@ -595,7 +589,7 @@ def head_metadata(url, policy, on_retry):
             # caller falls back to the ordinary download path.
             raise UnsupportedHead() from error
         try:
-            return response.status, dict(response.headers), response.url
+            return response.status, dict(response.headers), urljoin(url, response.url)
         finally:
             response.close()
 
@@ -690,34 +684,69 @@ def run_large(spec, cache, directory, destination, item_id, connections,
     width = VERY_LARGE_RANGE if very_large else 16 * MIB
     identity = {"url": spec["url"], "resolvedURL": resolved_url,
                 "validator": validator, "length": length}
-    data = cache / "large.data"
     checkpoint = cache / "large.json"
+    # The resumable file lives on the destination volume so publication is a
+    # same-volume hard link instead of a full second copy of very large files.
+    staging = directory / f".downloadjet-{item_id}.data"
+    # Checkpoints from earlier builds stored the resumable file in the cache.
+    # Adopt it instead of discarding hours of progress on a partial download.
+    legacy = cache / "large.data"
+    spans = ranges_for(length, width)
+    offsets = [0] * len(spans)
     valid = False
+    data = staging
     try:
         saved = json.loads(checkpoint.read_text())
-        info = data.stat()
-        offsets = saved["offsets"]
+        saved_offsets = saved["offsets"]
         saved_identity = dict(saved["identity"])
         saved_width = saved_identity.pop("width")
         if saved_identity == identity and saved_width in (16 * MIB, width):
             saved_spans = ranges_for(length, saved_width)
-            valid = (info.st_size == length
-                     and saved["inode"] == info.st_ino and saved["device"] == info.st_dev
-                     and len(offsets) == len(saved_spans)
-                     and all(type(n) is int and 0 <= n <= end - start + 1
-                             for n, (start, end) in zip(offsets, saved_spans)))
-            if valid:
-                width = saved_width
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            for candidate in (staging, legacy):
+                try:
+                    info = candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                if (stat.S_ISREG(info.st_mode) and info.st_size == length
+                        and saved["inode"] == info.st_ino and saved["device"] == info.st_dev
+                        and len(saved_offsets) == len(saved_spans)
+                        and all(type(n) is int and 0 <= n <= end - start + 1
+                                for n, (start, end) in zip(saved_offsets, saved_spans))):
+                    valid = True
+                    data = candidate
+                    width = saved_width
+                    spans = saved_spans
+                    offsets = saved_offsets
+                    break
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
         pass
-    spans = ranges_for(length, width)
+
+    if valid and data == legacy:
+        # Hard linking preserves the checkpoint's inode and never overwrites
+        # an existing path. On different volumes, keep the old cache file and
+        # publish it via a final copy instead of discarding valid progress.
+        try:
+            os.link(legacy, staging)
+        except OSError as error:
+            if error.errno not in (errno.EXDEV, errno.EEXIST, errno.ENOTSUP):
+                raise
+        else:
+            data = staging
     identity["width"] = width
     if not valid:
         checkpoint.unlink(missing_ok=True)
-        data.unlink(missing_ok=True)
-        offsets = [0] * len(spans)
+        staging.unlink(missing_ok=True)
     flags = os.O_RDWR | os.O_NOFOLLOW
     fd = os.open(data, flags if valid else flags | os.O_CREAT | os.O_EXCL, 0o600)
+    if valid:
+        info = os.fstat(fd)
+        if (info.st_ino, info.st_dev, info.st_size) != (saved["inode"], saved["device"], length):
+            os.close(fd)
+            raise BadResponse("Saved download file changed during resume.")
+    if data == staging and valid and legacy.exists():
+        # A migration may have been interrupted between the link and unlink.
+        if legacy.stat().st_ino == info.st_ino and legacy.stat().st_dev == info.st_dev:
+            legacy.unlink()
     stopping = threading.Event()
     responses = set()
     response_lock = threading.Lock()
@@ -745,12 +774,14 @@ def run_large(spec, cache, directory, destination, item_id, connections,
             first = start + offsets[index]
             response = open_response(spec["url"], {"Range": f"bytes={first}-{end}",
                                                    "If-Range": validator})
+            finished = threading.Event()
             success = False
             with response_lock:
                 if stopping.is_set():
                     response.abort()
                     raise Cancelled()
                 responses.add(response)
+            watchdog = _start_watchdog(response, finished, stopping)
             try:
                 header = "ETag" if validator.startswith('"') else "Last-Modified"
                 # Require an explicit length so checkpointed bytes cannot precede
@@ -779,6 +810,8 @@ def run_large(spec, cache, directory, destination, item_id, connections,
                     progress.update(index, offsets[index], len(block))
                 success = True
             finally:
+                finished.set()
+                watchdog.join()
                 with response_lock:
                     responses.discard(response)
                 if success:
@@ -829,26 +862,46 @@ def run_large(spec, cache, directory, destination, item_id, connections,
 
         check_cancelled()
         emit_phase("Finishing file")
-        try:
-            os.link(data, destination)
-        except OSError as error:
-            if error.errno != errno.EXDEV:
-                raise
-            staging = directory / f".downloadjet-{item_id}.tmp"
-            with staging.open("xb") as output:
-                try:
-                    with data.open("rb") as source:
-                        while block := source.read(READ_SIZE):
-                            check_cancelled()
-                            output.write(block)
-                    output.flush()
-                    os.fsync(output.fileno())
-                    check_cancelled()
-                    os.link(staging, destination)
-                finally:
-                    staging.unlink(missing_ok=True)
+        # The resumable file already lives on the destination volume, so this is
+        # a same-volume link; dropping the staging name leaves the completed
+        # file. A failed run keeps the staging file so the next attempt can
+        # resume from the checkpoint.
+        if data == staging:
+            os.link(staging, destination)
+            staging.unlink(missing_ok=True)
+        else:
+            try:
+                os.link(data, destination)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                temporary = directory / f".downloadjet-{item_id}.tmp"
+                with temporary.open("xb") as output:
+                    try:
+                        with data.open("rb") as source:
+                            while block := source.read(READ_SIZE):
+                                check_cancelled()
+                                output.write(block)
+                        output.flush()
+                        os.fsync(output.fileno())
+                        check_cancelled()
+                        os.link(temporary, destination)
+                    finally:
+                        temporary.unlink(missing_ok=True)
     finally:
         os.close(fd)
+
+
+def _start_watchdog(response, finished, *stops):
+    """Hard-close a stalled response when cancelled or a peer retires the range."""
+    def watch():
+        while not finished.wait(0.05):
+            if _cancelled.is_set() or any(stop.is_set() for stop in stops):
+                response.abort()
+                return
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    return thread
 
 
 def run_ranged(spec, cache, directory, destination, item_id, connections,

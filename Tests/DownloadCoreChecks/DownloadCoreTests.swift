@@ -126,6 +126,12 @@ final class DownloadCoreTests {
         for text in ["file:///etc/passwd", "https://user:pass@example.com", "", "a string"] { XCTAssertThrowsError(try DownloadItem.parseURLs(text)) }
         XCTAssertEqual(DownloadItem.safeFilename("../file:bad"), ".._file_bad")
         XCTAssertEqual(DownloadItem.safeFilename(".."), "download")
+        // Multi-byte names truncate on UTF-8 boundaries and stay within the limit.
+        let multibyte = String(repeating: "下", count: 300)
+        let shortened = DownloadItem.safeFilename(multibyte)
+        XCTAssertTrue(shortened.utf8.count <= 180)
+        XCTAssertTrue(shortened.unicodeScalars.allSatisfy { $0.value != 0xFFFD })
+        XCTAssertEqual(shortened, String(repeating: "下", count: 60))
     }
     func testParallelDownloadIsByteExact() async throws {
         let item = item("range")
@@ -210,6 +216,76 @@ final class DownloadCoreTests {
             XCTAssertEqual(received[offset..<(offset + block.count)], block)
         }
         XCTAssertEqual(network.total, Int64(127 * block.count))
+    }
+    func testPythonLegacyCheckpointMigratesToDestinationStaging() async throws {
+        // A checkpoint written before destination-volume staging stored the
+        // resumable file in the cache. Updating must adopt it, not re-download.
+        // A distinct path keeps the fixture's per-(path, range) request counters
+        // independent of the large-file resume test that ran before this one.
+        let item = item("benchmark/resume-128-legacy")
+        let cache = root.appendingPathComponent("cache")
+        let directory = item.directory
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        // Simulate an interrupted legacy run: the resumable file is pre-allocated
+        // to the full length (as the engine's ftruncate does) with 16 MiB written.
+        let legacyData = cache.appendingPathComponent("large.data")
+        let block = Data((0..<(1024 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        var legacy = Data()
+        for _ in 0..<16 { legacy.append(block) }
+        // Pad to the full 128 MiB length the engine expects
+        legacy.append(Data(count: 112 * 1024 * 1024))
+        try legacy.write(to: legacyData)
+        // The checkpoint must carry the file's real inode/device so the engine
+        // accepts it after migrating the file to the destination volume.
+        var stats = stat()
+        XCTAssertEqual(stat(legacyData.path, &stats), 0)
+        let checkpoint: [String: Any] = ["identity": ["url": item.url.absoluteString, "resolvedURL": item.url.absoluteString,
+                                                       "validator": "\"version-1\"", "length": 128 * 1024 * 1024, "width": 16 * 1024 * 1024],
+                                          "inode": Int(stats.st_ino), "device": Int(stats.st_dev),
+                                          "offsets": [16 * 1024 * 1024] + Array(repeating: 0, count: 7)]
+        try JSONSerialization.data(withJSONObject: checkpoint).write(to: cache.appendingPathComponent("large.json"))
+        let network = NetworkByteCounter()
+        try await Transfer.run(item: item, cache: cache, connections: 1,
+                               receivedBytes: { network.add($0) },
+                               progress: { _, _ in }, engine: .python)
+        let received = try Data(contentsOf: item.destination, options: .mappedIfSafe)
+        XCTAssertEqual(received.count, 128 * block.count)
+        for offset in stride(from: 0, to: received.count, by: block.count) {
+            XCTAssertEqual(received[offset..<(offset + block.count)], block)
+        }
+        // Only the 112 MiB beyond the saved 16 MiB was fetched.
+        XCTAssertEqual(network.total, Int64(112 * block.count))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyData.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(".downloadjet-\(item.id.uuidString).data").path))
+    }
+    func testRedirectedDownloadRecordsResolvedURLForResume() async throws {
+        let item = item("redirect")
+        let cache = root.appendingPathComponent("cache")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let resolved = base.appendingPathComponent("range")
+        let length = Int64(expected.count)
+        let chunkSize: Int64 = 4 * 1024 * 1024
+        let saved = Manifest(url: item.url, length: length, validator: "\"version-1\"",
+                             chunkSize: chunkSize, resolvedURL: resolved)
+        try JSONEncoder().encode(saved).write(to: cache.appendingPathComponent("manifest.json"))
+        try expected.prefix(Int(chunkSize)).write(to: cache.appendingPathComponent("0.part"))
+        let bytes = NetworkByteCounter()
+        try await Transfer.run(item: item, cache: cache, receivedBytes: { bytes.add($0) },
+                               progress: { _, _ in }, engine: DownloadCoreTests.engine)
+        XCTAssertEqual(try Data(contentsOf: item.destination), expected)
+        XCTAssertEqual(bytes.total, length - chunkSize)
+    }
+
+    func testRedirectTargetMismatchRejected() async throws {
+        let item = item("redirect-mismatch")
+        let cache = root.appendingPathComponent("cache")
+        do {
+            try await Transfer.run(item: item, cache: cache, progress: { _, _ in }, engine: DownloadCoreTests.engine)
+            XCTFail("A mismatched redirect target must be rejected")
+        } catch { XCTAssertTrue(error is DownloadError) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
+        let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: cache.appendingPathComponent("manifest.json")))
+        XCTAssertEqual(manifest.resolvedURL, base.appendingPathComponent("range"))
     }
     func testChangedValidatorDiscardsCachedChunks() async throws {
         let item = item("range"), cache = root.appendingPathComponent("cache")
@@ -428,6 +504,8 @@ private func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T) 
         try reset(); try await suite.testHTTPFailureDoesNotPublishFile(); print("PASS HTTP failure")
         try suite.testRecoveryPolicy(); print("PASS retry policy, Retry-After, and permanent failures")
         try suite.testHostConnectionRules(); print("PASS exact-host connection rules")
+        try reset(); try await suite.testRedirectedDownloadRecordsResolvedURLForResume(); print("PASS redirected download retains compatible chunks")
+        try reset(); try await suite.testRedirectTargetMismatchRejected(); print("PASS inconsistent redirect targets rejected")
         try reset(); try await suite.testTemporaryFailuresRecover(); print("PASS automatic recovery for files and chunks")
         try reset(); try await suite.testRetryBudgetAndCancellation(); print("PASS retry budget and cancellation during backoff")
         try reset(); try await suite.testAdaptiveRangesAndSmallFiles(); print("PASS adaptive ranges and small-file integrity")
@@ -444,6 +522,9 @@ private func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T) 
             try reset()
             try await suite.testPythonLargeFileResume()
             print("PASS Python resumes direct-write offsets for large files")
+            try reset()
+            try await suite.testPythonLegacyCheckpointMigratesToDestinationStaging()
+            print("PASS Python adopts legacy cache checkpoints after the staging move")
         }
         print("All core checks passed.")
     }
