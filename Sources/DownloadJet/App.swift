@@ -75,10 +75,10 @@ struct MainView: View {
                     Button { showingAdd = true } label: { Label("Add URL", systemImage: "plus") }.buttonStyle(.borderedProminent).controlSize(.large)
                 }.padding(26)
                 HStack(spacing: 16) {
-                    stat("TRANSFER SPEED", bytes(Int64(store.totalSpeed)) + "/s", "arrow.down.circle.fill", .blue)
+                    stat("TRANSFER SPEED", bytes(Int64(store.smoothTotalSpeed)) + "/s", "arrow.down.circle.fill", .blue)
                     stat("COMPLETED", "\(store.items.filter { $0.status == .completed }.count) files", "checkmark.circle.fill", .green)
                     stat("IN QUEUE", "\(store.items.filter { $0.status == .queued }.count) files", "clock.fill", .orange)
-                    SpeedHistoryView(samples: store.speedHistory, speed: store.totalSpeed)
+                    SpeedHistoryView(samples: store.speedHistory, speed: store.smoothTotalSpeed)
                 }.padding(.horizontal, 26).padding(.bottom, 22)
                 Divider()
                 if visible.isEmpty {
@@ -152,10 +152,10 @@ struct DownloadRow: View {
                 HStack {
                     Text(item.url.host ?? "").lineLimit(1)
                     Text("·")
-                    Text(item.total > 0 ? "\(bytes(item.received)) of \(bytes(item.total))" : bytes(item.received))
+                    Text(sizeLabel(item))
                     if let date = item.scheduled { Text("· \(date.formatted(date: .abbreviated, time: .shortened))") }
                     Spacer()
-                    if let speed = store.speeds[item.id], speed > 0 { Text(bytes(Int64(speed)) + "/s").monospacedDigit() }
+                    if let speed = store.smoothSpeeds[item.id], speed > 0 { Text(bytes(Int64(speed)) + "/s").monospacedDigit() }
                 }.font(.caption).foregroundStyle(.secondary)
                 if let recovery = store.recoveryMessages[item.id] { Text(recovery).font(.caption).foregroundStyle(.orange) }
                 if let error = item.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
@@ -170,6 +170,13 @@ struct DownloadRow: View {
                 Button { store.resume(item.id) } label: { Image(systemName: "play.fill") }.help("Resume")
             }
         }.padding(.vertical, 13)
+    }
+    // Size with a stable time-remaining estimate while a download is active.
+    private func sizeLabel(_ item: DownloadItem) -> String {
+        let size = item.total > 0 ? "\(bytes(item.received)) of \(bytes(item.total))" : bytes(item.received)
+        guard item.status == .downloading, item.total > 0, item.received < item.total,
+              let speed = store.smoothSpeeds[item.id], speed > 1024 else { return size }
+        return size + " · " + remainingTimeLabel(Double(item.total - item.received) / speed)
     }
 }
 struct AddDownloadView: View {

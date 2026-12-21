@@ -34,6 +34,21 @@ struct SpeedHistoryView: View {
                 fill.addLine(to: CGPoint(x: first.x, y: bottom)); fill.closeSubpath()
                 context.fill(fill, with: .linearGradient(Gradient(colors: [.blue.opacity(0.3), .blue.opacity(0.02)]), startPoint: .zero, endPoint: CGPoint(x: 0, y: bottom)))
                 context.stroke(line, with: .color(.blue), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                // Value labels for the top (scale maximum) and middle gridlines,
+                // left-aligned inside the plot. A translucent chip keeps them
+                // readable where the speed curve passes behind them.
+                if speed > 0 {
+                    for (fraction, value) in [(0.0, maximum), (0.5, maximum / 2)] {
+                        let y = 1 + (bottom - 1) * fraction
+                        let text = bytes(Int64(value)) + "/s"
+                        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 8)]
+                        let textSize = (text as NSString).size(withAttributes: attributes)
+                        let chip = CGRect(x: 2, y: y + 1, width: textSize.width + 6, height: textSize.height + 3)
+                        context.fill(Path(roundedRect: chip, cornerRadius: 3), with: .color(Color(nsColor: .controlBackgroundColor).opacity(0.8)))
+                        context.draw(Text(text).font(.system(size: 8)).foregroundStyle(.secondary),
+                                     at: CGPoint(x: 5, y: y + 2.5), anchor: .topLeading)
+                    }
+                }
             }.frame(height: 38).accessibilityHidden(true)
             HStack {
                 Text("30s ago"); Spacer(); Text("Now")
@@ -42,7 +57,7 @@ struct SpeedHistoryView: View {
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(width: 220)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .help("Combined download speed over the last 30 seconds. Updates five times per second and includes retry traffic.")
+        .help("Combined download speed over the last 30 seconds. Smoothed over a rolling half-second window, sampled five times per second, and includes retry traffic. The top and middle gridlines are labeled with their speed values.")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Live download speed, last 30 seconds")
         .accessibilityValue(bytes(Int64(speed)) + " per second")

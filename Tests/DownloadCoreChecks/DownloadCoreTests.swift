@@ -94,19 +94,26 @@ final class DownloadCoreTests: @unchecked Sendable {
         var history = DownloadSpeedHistory(now: 0)
         XCTAssertEqual(history.samples.count, 151)
         XCTAssertEqual(history.samples.first?.time, -30)
-        history.record(1024, for: first); history.record(2048, for: second)
-        history.record(-100, for: first)
+        history.record(1024, for: first, at: 0.0); history.record(2048, for: second, at: 0.0)
+        history.record(-100, for: first, at: 0.0)
         history.sample(at: 0.2)
-        XCTAssertEqual(history.totalSpeed, 15360)
-        XCTAssertEqual(history.speeds[first], 5120)
-        XCTAssertEqual(history.speeds[second], 10240)
+        // Rolling half-second window: a burst contributes bytes / window.
+        XCTAssertEqual(history.totalSpeed, 6144)
+        XCTAssertEqual(history.speeds[first], 2048)
+        XCTAssertEqual(history.speeds[second], 4096)
+        XCTAssertTrue(history.smoothTotalSpeed > 0 && history.smoothTotalSpeed < 6144)
+        XCTAssertTrue((history.smoothSpeeds[first] ?? 0) > 0)
+        XCTAssertEqual(history.samples.last?.bytesPerSecond, history.smoothTotalSpeed)
         history.sample(at: 0.4)
-        XCTAssertEqual(history.totalSpeed, 0)
+        XCTAssertEqual(history.totalSpeed, 6144) // burst still inside the window
+        let smoothAfterBurst = history.smoothTotalSpeed
+        history.sample(at: 0.6)
+        XCTAssertEqual(history.totalSpeed, 0) // window slid past the burst
         XCTAssertTrue(history.speeds.isEmpty)
-        XCTAssertTrue(history.samples.contains { $0.bytesPerSecond == 15360 })
-        history.record(1024, for: first)
-        history.sample(at: 1.4) // Delayed timers use real elapsed time, not a fixed divisor.
-        XCTAssertTrue(abs(history.totalSpeed - 1024) < 0.001)
+        XCTAssertTrue(history.smoothTotalSpeed < smoothAfterBurst)
+        history.record(1024, for: first, at: 0.6)
+        history.sample(at: 0.8)
+        XCTAssertEqual(history.totalSpeed, 2048) // window rate, not elapsed-divided
         for tick in 8...185 { history.sample(at: Double(tick) / 5) }
         XCTAssertEqual(history.samples.count, 151)
         XCTAssertEqual(history.samples.first?.time, 7)
@@ -114,10 +121,10 @@ final class DownloadCoreTests: @unchecked Sendable {
         XCTAssertTrue(history.samples.allSatisfy { $0.bytesPerSecond == 0 })
         history.sample(at: 200) // A long idle gap expires all old measurements.
         XCTAssertTrue(history.samples.allSatisfy { $0.time >= 170 })
-        history.record(1000, for: first)
-        history.sample(at: 199); history.sample(at: 200)
+        history.record(1000, for: first, at: 200.0)
         history.sample(at: 200.2)
-        XCTAssertTrue(abs(history.totalSpeed - 5000) < 0.001)
+        XCTAssertEqual(history.totalSpeed, 2000)
+        XCTAssertTrue(history.smoothTotalSpeed > 0 && history.smoothTotalSpeed < 2000)
     }
     func testRangeBoundaries() {
         XCTAssertEqual(Transfer.ranges(length: 10, chunkSize: 4), [0...3, 4...7, 8...9])
@@ -303,6 +310,9 @@ final class DownloadCoreTests: @unchecked Sendable {
         var excludeEnv = ProcessInfo.processInfo.environment
         excludeEnv["no_proxy"] = "*"
         excludeEnv["PYTHONPATH"] = engineScript.deletingLastPathComponent().path
+        // Importing the engine from its source directory would otherwise drop
+        // a __pycache__ next to it, which SwiftPM reports as an unhandled file.
+        excludeEnv["PYTHONDONTWRITEBYTECODE"] = "1"
         let exclusion = Process()
         exclusion.executableURL = interpreter
         exclusion.arguments = ["-c", """
@@ -832,7 +842,7 @@ private func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T) 
         try suite.setUpWithError()
         defer { try? suite.tearDownWithError() }
         suite.testRangeBoundaries(); print("PASS range boundaries")
-        suite.testSpeedHistory(); print("PASS 200-millisecond speed sampling, aggregation, idle decay, and 30-second history")
+        suite.testSpeedHistory(); print("PASS 200-millisecond speed sampling over a rolling half-second window, aggregation, smoothing, idle decay, and 30-second history")
         try suite.testURLValidationAndFilenames(); print("PASS URL and filename validation")
         try await suite.testParallelDownloadIsByteExact(); print("PASS parallel byte integrity")
         // Give each test a fresh destination/cache while retaining the fixture server.

@@ -9,6 +9,10 @@ import DownloadCore
     @Published var message: String?
     @Published var queueRunning = true
     @Published var speeds: [UUID: Double] = [:]
+    // Smoothed display speeds (EMA over the sampling window); the instantaneous
+    // `speeds` are too spiky to show without jumping.
+    @Published private(set) var smoothSpeeds: [UUID: Double] = [:]
+    @Published private(set) var smoothTotalSpeed: Double = 0
     @Published private(set) var totalSpeed: Double = 0
     @Published private(set) var speedHistory: [DownloadSpeedSample] = []
     @Published var connections = 4 { didSet { savePreferences() } }
@@ -22,6 +26,9 @@ import DownloadCore
     private struct Preferences: Codable { var connections: Int; var maxRetries: Int; var hostRules: [HostConnectionRule]; var engine: DownloadEngine?; var bandwidthLimit: Int? }
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var tokens: [UUID: UUID] = [:]
+    // Downloads the user removed while a cancelled transfer was still unwinding;
+    // the task's cleanup finishes the removal once the slot is free.
+    private var pendingRemove: Set<UUID> = []
     private let networkBytes = ReceivedByteCounter()
     private var speedMeter = DownloadSpeedHistory(now: ProcessInfo.processInfo.systemUptime)
     private var timer: Timer?
@@ -57,9 +64,13 @@ import DownloadCore
         }
     }
     func sampleSpeed() {
-        for (id, bytes) in networkBytes.take() { speedMeter.record(bytes, for: id) }
+        for (id, chunks) in networkBytes.take() {
+            for (time, bytes) in chunks { speedMeter.record(bytes, for: id, at: time) }
+        }
         speedMeter.sample(at: ProcessInfo.processInfo.systemUptime)
         speeds = speedMeter.speeds
+        smoothSpeeds = speedMeter.smoothSpeeds
+        smoothTotalSpeed = speedMeter.smoothTotalSpeed
         totalSpeed = speedMeter.totalSpeed
         speedHistory = speedMeter.samples
     }
@@ -106,6 +117,8 @@ import DownloadCore
         let retryPolicy = RetryPolicy(maxRetries: maxRetries)
         let engine = engine
         let limit = bandwidthLimit
+        speedMeter.clearSpeeds(for: id); smoothSpeeds[id] = nil
+        networkBytes.activate(id, token: token)
         tokens[id] = token
         let networkBytes = networkBytes
         let cache = support.appendingPathComponent("Parts").appendingPathComponent(id.uuidString)
@@ -114,7 +127,7 @@ import DownloadCore
                 try await Transfer.run(item: item, cache: cache, connections: connections, phase: { [self] phase in
                     await setPhase(id, token: token, phase: phase)
                 }, retryPolicy: retryPolicy, receivedBytes: { count in
-                    networkBytes.record(count, for: id)
+                    networkBytes.record(count, for: id, at: ProcessInfo.processInfo.systemUptime, token: token)
                 }, retrying: { [self] attempt, delay in
                     await reportRecovery(id, token: token, attempt: attempt, delay: delay)
                 }, progress: { [self] received, total in
@@ -132,8 +145,18 @@ import DownloadCore
                     if items[i].status == .downloading { items[i].status = .failed; items[i].error = error.localizedDescription }
                 }
             }
-            tasks[id] = nil; tokens[id] = nil; speeds[id] = nil; recoveryMessages[id] = nil; phases[id] = nil
-            save(); pump()
+            // Runs only after Transfer.run has fully returned: the native task
+            // group has drained every child request, or the Python child has
+            // exited and its pipes have reached end-of-file. Freeing the slot
+            // here — rather than at pause time — is what guarantees a resumed
+            // transfer never overlaps a cancelled one on the same files.
+            if tokens[id] == token {
+                tasks[id] = nil; tokens[id] = nil; speeds[id] = nil; recoveryMessages[id] = nil; phases[id] = nil
+                speedMeter.clearSpeeds(for: id); smoothSpeeds[id] = nil; networkBytes.deactivate(id)
+                save()
+                if pendingRemove.remove(id) != nil { removeItem(id); return }
+                pump()
+            }
         }
         save()
     }
@@ -154,10 +177,24 @@ import DownloadCore
     }
     func pause(_ id: UUID) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        items[i].status = .paused; tasks[id]?.cancel(); speeds[id] = nil; recoveryMessages[id] = nil; phases[id] = nil; save()
+        items[i].status = .paused
+        tasks[id]?.cancel()
+        // The task slot is held until the cancelled transfer has fully unwound:
+        // URLSession cancellation and subprocess termination are asynchronous,
+        // and a resumed transfer must never reopen the cache, staging, and
+        // destination files while the old one is still running. The task's
+        // cleanup frees the slot and starts a queued resume. Speed state clears
+        // immediately so the UI stops reporting the paused transfer at once.
+        speeds[id] = nil; recoveryMessages[id] = nil; phases[id] = nil
+        speedMeter.clearSpeeds(for: id); smoothSpeeds[id] = nil; networkBytes.deactivate(id)
+        save()
     }
     func resume(_ id: UUID) {
-        guard let i = items.firstIndex(where: { $0.id == id }), tasks[id] == nil else { return }
+        guard let i = items.firstIndex(where: { $0.id == id }), items[i].status != .completed else { return }
+        // A paused download may still be draining its cancelled transfer. Queue
+        // it and let the task's cleanup start it once the slot is free; starting
+        // immediately would overlap two transfers on the same partial files.
+        if tasks[id] != nil, items[i].status != .paused { return }
         items[i].status = .queued; items[i].scheduled = nil; queueRunning = true; save(); pump()
     }
     func pauseAll() { queueRunning = false; for item in items where item.status == .downloading || item.status == .queued { pause(item.id) } }
@@ -166,7 +203,12 @@ import DownloadCore
         queueRunning = true; save(); pump()
     }
     func remove(_ id: UUID) {
-        guard tasks[id] == nil else { pause(id); return }
+        // A transfer that is still unwinding must not have its files deleted
+        // underneath it; pause it and finish the removal in the task cleanup.
+        if tasks[id] != nil { pause(id); pendingRemove.insert(id); return }
+        removeItem(id)
+    }
+    private func removeItem(_ id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         let item = items[index]
         let cache = support.appendingPathComponent("Parts").appendingPathComponent(id.uuidString)
@@ -181,6 +223,7 @@ import DownloadCore
             return
         }
         items.removeAll { $0.id == id }
+        speedMeter.clearSpeeds(for: id); smoothSpeeds[id] = nil; networkBytes.deactivate(id)
         save()
     }
     // Records a SHA-256 of each completed file in the background so integrity
@@ -222,7 +265,7 @@ import DownloadCore
                 guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
                 if actual == nil { self.message = "Could not read the file to verify its checksum." }
                 else if let expected, actual == expected { self.message = "Integrity verified: \(self.items[i].filename) matches its recorded checksum." }
-                else if let expected {
+                else if expected != nil {
                     self.items[i].error = "Checksum mismatch — the file may be corrupted."
                     self.message = "Integrity check failed for \(self.items[i].filename)."
                 } else {
@@ -249,15 +292,27 @@ import DownloadCore
     func shutdown() { queueRunning = false; for id in Array(tasks.keys) { pause(id) }; save() }
 }
 // Delegate callbacks add bytes without publishing UI updates for every packet.
+// The counter is activated with the transfer's generation token, and a callback
+// is only counted when it carries that token: bytes from a cancelled transfer
+// that is still unwinding — or from a generation that has since been replaced
+// by pause/resume — can never inflate the combined speed.
 private final class ReceivedByteCounter: @unchecked Sendable {
     private let lock = NSLock()
-    private var pending: [UUID: Int64] = [:]
-    func record(_ bytes: Int64, for id: UUID) {
+    private var pending: [UUID: [(TimeInterval, Double)]] = [:]
+    private var tokens: [UUID: UUID] = [:]
+    func activate(_ id: UUID, token: UUID) {
+        lock.lock(); tokens[id] = token; lock.unlock()
+    }
+    func deactivate(_ id: UUID) {
+        lock.lock(); tokens[id] = nil; pending[id] = nil; lock.unlock()
+    }
+    func record(_ bytes: Int64, for id: UUID, at time: TimeInterval, token: UUID) {
         guard bytes > 0 else { return }
         lock.lock(); defer { lock.unlock() }
-        pending[id, default: 0] += bytes
+        guard tokens[id] == token else { return }
+        pending[id, default: []].append((time, Double(bytes)))
     }
-    func take() -> [UUID: Int64] {
+    func take() -> [UUID: [(TimeInterval, Double)]] {
         lock.lock(); defer { lock.unlock() }
         let result = pending
         pending.removeAll(keepingCapacity: true)
@@ -269,3 +324,13 @@ private enum StorageError: LocalizedError {
     var errorDescription: String? { "Saved download data is unavailable. Resolve the startup error and reopen DownloadJet." }
 }
 func bytes(_ value: Int64) -> String { ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
+// Human-readable time-remaining label for in-flight downloads.
+func remainingTimeLabel(_ seconds: TimeInterval) -> String {
+    guard seconds.isFinite, seconds > 0 else { return "" }
+    let total = max(1, Int(seconds.rounded(.up)))
+    if total < 60 { return "about \(total)s left" }
+    let minutes = total / 60
+    if minutes < 60 { return "about \(minutes) min left" }
+    let hours = minutes / 60
+    return "about \(hours) hr \(minutes % 60) min left"
+}

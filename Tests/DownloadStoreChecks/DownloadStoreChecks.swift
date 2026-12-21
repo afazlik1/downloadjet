@@ -70,16 +70,67 @@ import DownloadCore
         precondition(restored.message?.contains("Integrity verified") == true, "Verification did not report success")
         print("PASS completed downloads record and verify a SHA-256 checksum")
 
+        // A slow fixture transfer lets the speed checks sample mid-flight.
+        try restored.add(text: "\(base)/slow", directory: output, scheduled: nil, downloadLater: true)
+        let slowID = restored.items.last!.id
+        restored.resume(slowID)
+        try await Task.sleep(nanoseconds: 400_000_000)
         restored.sampleSpeed()
-        precondition(restored.totalSpeed > 0 && restored.speedHistory.last?.bytesPerSecond == restored.totalSpeed)
-        precondition(restored.speeds[first.id] == restored.totalSpeed)
-        let peak = restored.totalSpeed
-        try await Task.sleep(nanoseconds: 220_000_000)
+        precondition(restored.totalSpeed > 0 && restored.speeds[slowID] == restored.totalSpeed)
+        precondition(restored.speedHistory.last?.bytesPerSecond == restored.smoothTotalSpeed)
+        precondition((restored.smoothSpeeds[slowID] ?? 0) > 0, "Smoothed speed was not seeded from the first sample")
+        precondition(restored.smoothTotalSpeed > 0, "Smoothed total speed was not seeded")
+        let peak = restored.smoothTotalSpeed
+        // Pausing must stop the reported speed at once, not fade it out.
+        restored.pause(slowID)
+        restored.sampleSpeed()
+        precondition(restored.totalSpeed == 0 && restored.speeds.isEmpty)
+        precondition(restored.smoothTotalSpeed == 0)
+        restored.resume(slowID)
+        let slowDeadline = Date().addingTimeInterval(15)
+        while restored.items.first(where: { $0.id == slowID })?.status != .completed && Date() < slowDeadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        precondition(restored.items.first(where: { $0.id == slowID })?.status == .completed, "Slow transfer did not complete")
+        // A completed transfer stays quiet even if late bytes arrive.
         restored.sampleSpeed()
         precondition(restored.totalSpeed == 0 && restored.speeds.isEmpty)
         precondition(restored.speedHistory.contains { $0.bytesPerSecond == peak })
         precondition(restored.speedHistory.count <= DownloadSpeedHistory.sampleLimit)
-        print("PASS live network speed updates from received bytes and drops to zero while idle")
+        print("PASS live network speed tracks mid-flight bytes, stops at pause, and stays quiet after completion")
+
+        // Rapid pause/resume cycles: a resumed transfer must not start until the
+        // cancelled one has fully stopped, and the assembled file must still
+        // match the fixture bytes exactly — two generations writing the same
+        // partial files would corrupt it.
+        try restored.add(text: "\(base)/slow", directory: output, scheduled: nil, downloadLater: true)
+        let stressID = restored.items.last!.id
+        restored.resume(stressID)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        for _ in 0..<3 {
+            restored.pause(stressID)
+            restored.sampleSpeed()
+            precondition(restored.totalSpeed == 0 && restored.speeds.isEmpty, "A paused transfer still reports speed")
+            restored.resume(stressID)
+            try await Task.sleep(nanoseconds: 150_000_000)
+        }
+        let stressDeadline = Date().addingTimeInterval(20)
+        while restored.items.first(where: { $0.id == stressID })?.status != .completed && Date() < stressDeadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        precondition(restored.items.first(where: { $0.id == stressID })?.status == .completed, "Rapid pause/resume cycles did not complete the transfer")
+        let stressBytes = try Data(contentsOf: restored.items.first(where: { $0.id == stressID })!.destination)
+        let stressExpected = Data((0..<(9 * 1024 * 1024)).map { UInt8($0 % 256) })
+        precondition(stressBytes == stressExpected, "Rapid pause/resume corrupted the downloaded file")
+        restored.sampleSpeed()
+        precondition(restored.totalSpeed == 0 && restored.speeds.isEmpty)
+        print("PASS rapid pause/resume waits for the cancelled transfer and keeps the file intact")
+
+        precondition(remainingTimeLabel(30) == "about 30s left")
+        precondition(remainingTimeLabel(249) == "about 4 min left")
+        precondition(remainingTimeLabel(3725) == "about 1 hr 2 min left")
+        precondition(remainingTimeLabel(0) == "" && remainingTimeLabel(-5) == "")
+        print("PASS remaining-time labels format human-readable estimates")
 
         let waiting = restored.items[1]
         let staging = waiting.directory.appendingPathComponent(".downloadjet-\(waiting.id.uuidString).data")
@@ -90,9 +141,9 @@ import DownloadCore
         print("PASS removing an unfinished download deletes destination staging and retains completed output")
         restored.shutdown()
         let final = DownloadStore(applicationSupport: applicationSupport, automaticallySchedule: false)
-        precondition(final.items.count == 1 && final.items[0].status == .completed)
+        precondition(final.items.count == 3 && final.items.allSatisfy { $0.status == .completed })
         final.shutdown()
         print("PASS removing a saved link persists without starting it")
-        print("All 7 download-store checks passed.")
+        print("All 9 download-store checks passed.")
     }
 }
