@@ -1,5 +1,7 @@
 # Slow final range regression — 0.3.1
 
+> **Historical measurement.** The comparison below is between the 0.3.0 and 0.3.1 engines. The slow-tail hedging behavior it describes is still implemented, but the surrounding engine has changed since (see the parent benchmarks README); treat the timings as a record of that reproduction, not a current measurement.
+
 A final range can remain active indefinitely when a server sends occasional bytes slowly enough to avoid an idle timeout. In 0.3.0, workers whose ranges had finished could not help that request. This matches the class of slowdown shown by the user, although the remote server's actual cause was not traced or proven.
 
 The local fixture serves a 9 MiB file with different SHA-256-derived content in every 64 KiB block, so swapped or misplaced chunks are detectable. The first request for the final range receives only 64 KiB every 180 ms. Other requests, including a backup for that range, are unthrottled. Four workers are requested.

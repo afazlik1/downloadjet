@@ -128,84 +128,14 @@ private struct RunningRange {
     let task: Task<RangeEvent, Never>
 }
 
-/// A failure reported by the Python download engine subprocess. The optional
-/// status preserves the server's HTTP code so retry classification survives
-/// the subprocess boundary.
-public struct PythonTransferError: LocalizedError {
-    public let message: String
-    public let status: Int?
-    public init(message: String, status: Int? = nil) { self.message = message; self.status = status }
-    public var errorDescription: String? { message }
-}
-
-// One decoded event line from the Python engine's stdout.
-enum PythonEngineEvent {
-    case phase(TransferPhase)
-    case retrying(Int, TimeInterval)
-    // network: bytes fetched this session; received/total: cumulative file progress.
-    case progress(network: Int64, received: Int64, total: Int64)
-    case failed(String, Int?)
-}
-
-// Collects pipe output on a blocking reader thread; the async side reads the
-// finished snapshot once the child has exited and the pipes have closed.
-// Decodes one JSON-line event from the Python engine's stdout. Progress events
-// carry cumulative bytes; the caller converts them to per-session deltas.
-enum PythonEventDecoder {
-    static func decode(line: Data) -> PythonEngineEvent? {
-        guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], let kind = event["kind"] as? String else { return nil }
-        switch kind {
-        case "phase":
-            guard let value = event["phase"] as? String, let transfer = TransferPhase(rawValue: value) else { return nil }
-            return .phase(transfer)
-        case "retrying":
-            return .retrying((event["attempt"] as? NSNumber)?.intValue ?? 1, (event["delay"] as? NSNumber)?.doubleValue ?? 1)
-        case "progress":
-            return .progress(network: (event["network"] as? NSNumber)?.int64Value ?? 0, received: (event["received"] as? NSNumber)?.int64Value ?? 0, total: (event["total"] as? NSNumber)?.int64Value ?? 0)
-        case "failed":
-            return .failed(event["error"] as? String ?? "The download engine failed.", (event["status"] as? NSNumber)?.intValue)
-        default:
-            return nil
-        }
-    }
-}
-
-// Collects the engine's stderr on a reader thread. Structured "failed" events
-// are parsed into a message and status; anything else is kept as raw text.
-private final class PythonTextBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var lines: [String] = []
-    var failure: String?
-    var failureStatus: Int?
-    var invalidResponse = false
-    func drain(_ handle: FileHandle) {
-        var carried = Data()
-        while case let data = handle.availableData, !data.isEmpty {
-            carried.append(data)
-            while let newline = carried.firstIndex(of: 0x0A) {
-                let line = carried.subdata(in: carried.startIndex..<newline)
-                carried.removeSubrange(carried.startIndex...newline)
-                record(line: line)
-            }
-        }
-        if !carried.isEmpty { record(line: carried) }
-    }
-    private func record(line: Data) {
-        guard let text = String(data: line, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
-        lock.lock(); defer { lock.unlock() }
-        lines.append(text)
-        if let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], event["kind"] as? String == "failed" {
-            failure = event["error"] as? String ?? "The download engine failed."
-            failureStatus = (event["status"] as? NSNumber)?.intValue
-            invalidResponse = event["invalidResponse"] as? Bool ?? false
-        }
-    }
-}
-
 public enum DownloadEngine: String, Codable, Sendable {
     case urlSession
     case python
-    // Python is opt-in through Settings or the development environment.
+    // Automatic picks per file: native by default, the Python engine for large
+    // range-capable files when its runtime is available, falling back to native
+    // when the Python engine cannot start. Python remains opt-in through
+    // Settings or the development environment otherwise.
+    case automatic
     public static var preferred: DownloadEngine {
         if let value = ProcessInfo.processInfo.environment["DOWNLOADJET_ENGINE"], let engine = DownloadEngine(rawValue: value) { return engine }
         return .urlSession
@@ -265,7 +195,9 @@ public enum Transfer {
                         }
                         guard response.statusCode == 206, response.url == resolvedURL,
                               response.value(forHTTPHeaderField: "Content-Range") == "bytes \(range.lowerBound)-\(range.upperBound)/\(length)",
-                              (try fm.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value == range.upperBound - range.lowerBound + 1 else { throw DownloadError.invalidResponse }
+                              // FileManager.default is referenced directly: capturing the
+                              // enclosing `fm` binding would race the concurrent task.
+                              (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value == range.upperBound - range.lowerBound + 1 else { throw DownloadError.invalidResponse }
                         if let validator {
                             let header = validator.hasPrefix("\"") ? "ETag" : "Last-Modified"
                             if let actual = response.value(forHTTPHeaderField: header), actual != validator {
@@ -327,132 +259,6 @@ public enum Transfer {
             }
         }
     }
-    // Locates the Python engine: in the app bundle's Resources directory in a
-    // shipped build, or next to the sources during development and testing.
-    static func pythonScriptURL(file: String = #filePath) -> URL? {
-        let name = "download_engine.py"
-        if let resource = Bundle.main.resourceURL?.appendingPathComponent(name), FileManager.default.isExecutableFile(atPath: resource.path) { return resource }
-        var directory = URL(fileURLWithPath: file).deletingLastPathComponent()
-        for _ in 0..<8 {
-            let candidate = directory.appendingPathComponent(name)
-            if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate }
-            directory = directory.deletingLastPathComponent()
-        }
-        return nil
-    }
-    // Subprocess engine: the Python script streams JSON-line events on stdout and
-    // reports failures on stderr. Exit 0 is success, 130 is cancellation.
-    private static func runPython(item: DownloadItem, cache: URL, connections: Int, tailRecovery: TailRecoveryPolicy, phase: @escaping @Sendable (TransferPhase) async -> Void, retryPolicy: RetryPolicy, receivedBytes: @escaping @Sendable (Int64) -> Void, retrying: @escaping @Sendable (Int, TimeInterval) async -> Void, progress: @escaping @Sendable (Int64, Int64) async -> Void) async throws {
-        guard let script = pythonScriptURL() else { throw DownloadError.invalidResponse }
-        let spec: [String: Any] = [
-            "id": item.id.uuidString, "url": item.url.absoluteString, "filename": item.filename,
-            "directory": item.directory.path, "cache": cache.path, "connections": connections,
-            "retryPolicy": ["maxRetries": retryPolicy.maxRetries, "baseDelay": retryPolicy.baseDelay, "maxDelay": retryPolicy.maxDelay],
-            "tailRecovery": ["enabled": tailRecovery.enabled, "gracePeriod": tailRecovery.gracePeriod],
-        ]
-        let specification = try JSONSerialization.data(withJSONObject: spec)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "-u", script.path, "-"]
-        let input = Pipe()
-        process.standardInput = input
-        let events = Pipe(), problems = Pipe()
-        process.standardOutput = events
-        process.standardError = problems
-        // Events are delivered live so a phase callback (for example the tail
-        // recovery signal) can cancel the transfer while the child is running.
-        // The reader thread parses stdout line-by-line and yields into an
-        // unbounded stream; the async consumer awaits it concurrently with the
-        // process termination, and cancellation terminates the child so the
-        // pipes reach end-of-file and the stream finishes.
-        let (eventStream, eventContinuation) = AsyncStream<PythonEngineEvent>.makeStream()
-        let problemsText = PythonTextBuffer()
-        let readersDone = DispatchGroup()
-        readersDone.enter()
-        readersDone.enter()
-        let stdoutReader = Thread {
-            var carried = Data()
-            let handle = events.fileHandleForReading
-            while case let data = handle.availableData, !data.isEmpty {
-                carried.append(data)
-                while let newline = carried.firstIndex(of: 0x0A) {
-                    let line = carried.subdata(in: carried.startIndex..<newline)
-                    carried.removeSubrange(carried.startIndex...newline)
-                    if let event = PythonEventDecoder.decode(line: line) { eventContinuation.yield(event) }
-                }
-            }
-            if !carried.isEmpty, let event = PythonEventDecoder.decode(line: carried) { eventContinuation.yield(event) }
-            eventContinuation.finish()
-            readersDone.leave()
-        }
-        let stderrReader = Thread {
-            problemsText.drain(problems.fileHandleForReading)
-            readersDone.leave()
-        }
-        let (exitStatuses, exitContinuation) = AsyncStream<Int32>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        process.terminationHandler = { child in
-            exitContinuation.yield(child.terminationStatus)
-            exitContinuation.finish()
-        }
-        try process.run()
-        for reader in [stdoutReader, stderrReader] { reader.qualityOfService = .userInitiated; reader.start() }
-        do { try input.fileHandleForWriting.write(contentsOf: specification) }
-        catch { if process.isRunning { process.terminate() } }
-        try? input.fileHandleForWriting.close()
-        var lastPhase: TransferPhase?
-        var failure: String?
-        var failureStatus: Int?
-        // Consume live events while the process runs; cancellation terminates
-        // the child, the reader hits EOF, and the stream completes below.
-        let consumer = Task.detached {
-            var lastNetwork: Int64 = 0
-            for await event in eventStream {
-                switch event {
-                case let .phase(transfer):
-                    if transfer != lastPhase { lastPhase = transfer; await phase(transfer) }
-                case let .retrying(attempt, delay):
-                    await retrying(attempt, delay)
-                case let .progress(network, received, total):
-                    // The engine reports cumulative session bytes; deliver deltas
-                    // so byte counters sum to exactly the bytes fetched this run.
-                    let delta = max(0, network - lastNetwork)
-                    lastNetwork = network
-                    if delta > 0 { receivedBytes(delta) }
-                    await progress(received, total)
-                case let .failed(message, code):
-                    failure = message; failureStatus = code
-                }
-            }
-        }
-        let exitWaiter = Task.detached {
-            var iterator = exitStatuses.makeAsyncIterator()
-            return await iterator.next() ?? 1
-        }
-        let status = await withTaskCancellationHandler {
-            await exitWaiter.value
-        } onCancel: {
-            if process.isRunning { process.terminate() }
-        }
-        // The child exited; drain readers and finish live event delivery.
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            readersDone.notify(queue: .global()) { continuation.resume() }
-        }
-        await consumer.value
-        if let text = problemsText.failure { failure = failure ?? text; failureStatus = failureStatus ?? problemsText.failureStatus }
-        if status == 0 {
-            // Completed chunks are engine-private; a clean run leaves nothing behind.
-            try? FileManager.default.removeItem(at: cache)
-        }
-        if status == 130 || (status != 0 && Task.isCancelled) { throw CancellationError() }
-        if status != 0 {
-            if problemsText.invalidResponse { throw DownloadError.invalidResponse }
-            // Surface the server's HTTP code so callers can classify the failure.
-            if let code = failureStatus, [408, 429, 500, 502, 503, 504].contains(code) {
-                throw HTTPStatusError(status: code)
-            }
-            throw PythonTransferError(message: failure ?? "The Python download engine failed.", status: failureStatus)
-        }
-    }
     // Enough ranges to fill the requested workers, with bounded request/disk overhead.
     public static func chunkSize(length: Int64, connections: Int) -> Int64 {
         let workers = Int64(min(8, max(1, connections)))
@@ -464,6 +270,15 @@ public enum Transfer {
     public static func ranges(length: Int64, chunkSize: Int64) -> [ClosedRange<Int64>] {
         guard length > 0, chunkSize > 0 else { return [] }
         return stride(from: Int64(0), to: length, by: Int(chunkSize)).map { $0...min(length - 1, $0 + chunkSize - 1) }
+    }
+    // Whether the Python runtime (bundled script plus a working interpreter)
+    // is available on this machine.
+    public static var pythonRuntimeAvailable: Bool { pythonScriptURL() != nil && pythonInterpreter != nil }
+    // The automatic routing rule, isolated for testing: range-capable files
+    // larger than 64 MiB use the Python engine's durable resumable staging
+    // when its runtime is available; everything else stays native.
+    public static func automaticRoutesToPython(ranged: Bool, length: Int64, pythonAvailable: Bool) -> Bool {
+        pythonAvailable && ranged && length > 64 * 1024 * 1024
     }
     // Decides whether a saved layout can be resumed. A saved manifest is reused
     // only when it describes the same resource at the same resolved URL, so a
@@ -480,9 +295,9 @@ public enum Transfer {
         }
         return manifest
     }
-    public static func run(item: DownloadItem, cache: URL, connections: Int = 4, tailRecovery: TailRecoveryPolicy = TailRecoveryPolicy(), phase: @escaping @Sendable (TransferPhase) async -> Void = { _ in }, retryPolicy: RetryPolicy = RetryPolicy(), receivedBytes: @escaping @Sendable (Int64) -> Void = { _ in }, retrying: @escaping @Sendable (Int, TimeInterval) async -> Void = { _, _ in }, progress: @escaping @Sendable (Int64, Int64) async -> Void, engine: DownloadEngine = .preferred) async throws {
+    public static func run(item: DownloadItem, cache: URL, connections: Int = 4, tailRecovery: TailRecoveryPolicy = TailRecoveryPolicy(), phase: @escaping @Sendable (TransferPhase) async -> Void = { _ in }, retryPolicy: RetryPolicy = RetryPolicy(), receivedBytes: @escaping @Sendable (Int64) -> Void = { _ in }, retrying: @escaping @Sendable (Int, TimeInterval) async -> Void = { _, _ in }, progress: @escaping @Sendable (Int64, Int64) async -> Void, engine: DownloadEngine = .preferred, bytesPerSecond: Int64? = nil, bandwidthTokenFile: URL? = nil) async throws {
         if engine == .python {
-            try await runPython(item: item, cache: cache, connections: connections, tailRecovery: tailRecovery, phase: phase, retryPolicy: retryPolicy, receivedBytes: receivedBytes, retrying: retrying, progress: progress)
+            try await runPython(item: item, cache: cache, connections: connections, tailRecovery: tailRecovery, phase: phase, retryPolicy: retryPolicy, receivedBytes: receivedBytes, retrying: retrying, progress: progress, bytesPerSecond: bytesPerSecond, bandwidthTokenFile: bandwidthTokenFile)
             return
         }
         let fm = FileManager.default
@@ -507,6 +322,18 @@ public enum Transfer {
         let etag = http.value(forHTTPHeaderField: "ETag")
         let validator = (etag?.hasPrefix("W/") == false ? etag : nil) ?? http.value(forHTTPHeaderField: "Last-Modified")
         let ranged = length > 0 && http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "bytes" && validator != nil
+        // Automatic mode: large range-capable files use the Python engine's
+        // durable resumable staging when its runtime is available. A Python
+        // engine that cannot start falls back to the native path below; server
+        // and runtime failures propagate instead of silently switching engines.
+        if engine == .automatic, Self.automaticRoutesToPython(ranged: ranged, length: length, pythonAvailable: Self.pythonRuntimeAvailable) {
+            do {
+                try await runPython(item: item, cache: cache, connections: connections, tailRecovery: tailRecovery, phase: phase, retryPolicy: retryPolicy, receivedBytes: receivedBytes, retrying: retrying, progress: progress, bytesPerSecond: bytesPerSecond, bandwidthTokenFile: bandwidthTokenFile)
+                return
+            } catch is PythonEngineUnavailable {
+                // Fall through to the native path below.
+            }
+        }
         if ranged {
             let manifestURL = cache.appendingPathComponent("manifest.json")
             let previous = (try? Data(contentsOf: manifestURL)).flatMap { try? JSONDecoder().decode(Manifest.self, from: $0) }

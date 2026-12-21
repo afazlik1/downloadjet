@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import CryptoKit
+import UserNotifications
 import DownloadCore
 
 @MainActor final class DownloadStore: ObservableObject {
@@ -12,10 +14,12 @@ import DownloadCore
     @Published var connections = 4 { didSet { savePreferences() } }
     @Published var engine = DownloadEngine.preferred { didSet { savePreferences() } }
     @Published var maxRetries = 3 { didSet { savePreferences() } }
+    @Published var bandwidthLimit = 0 { didSet { savePreferences() } }
     @Published var hostRules: [HostConnectionRule] = [] { didSet { savePreferences() } }
     @Published var recoveryMessages: [UUID: String] = [:]
     @Published var phases: [UUID: TransferPhase] = [:]
-    private struct Preferences: Codable { var connections: Int; var maxRetries: Int; var hostRules: [HostConnectionRule]; var engine: DownloadEngine? }
+    // bandwidthLimit is optional in the file so older saved preferences decode.
+    private struct Preferences: Codable { var connections: Int; var maxRetries: Int; var hostRules: [HostConnectionRule]; var engine: DownloadEngine?; var bandwidthLimit: Int? }
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var tokens: [UUID: UUID] = [:]
     private let networkBytes = ReceivedByteCounter()
@@ -33,6 +37,7 @@ import DownloadCore
             if FileManager.default.fileExists(atPath: settings.path) {
                 let saved = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: settings))
                 connections = min(8, max(1, saved.connections)); maxRetries = min(5, max(0, saved.maxRetries)); hostRules = saved.hostRules
+                if let limit = saved.bandwidthLimit { bandwidthLimit = max(0, limit) }
                 if ProcessInfo.processInfo.environment["DOWNLOADJET_ENGINE"] == nil { engine = saved.engine ?? engine }
             }
             let file = support.appendingPathComponent("queue.json")
@@ -60,7 +65,7 @@ import DownloadCore
     }
     private func savePreferences() {
         guard storageReady else { return }
-        do { try JSONEncoder().encode(Preferences(connections: connections, maxRetries: maxRetries, hostRules: hostRules, engine: engine)).write(to: support.appendingPathComponent("preferences.json"), options: .atomic) }
+        do { try JSONEncoder().encode(Preferences(connections: connections, maxRetries: maxRetries, hostRules: hostRules, engine: engine, bandwidthLimit: bandwidthLimit)).write(to: support.appendingPathComponent("preferences.json"), options: .atomic) }
         catch { message = "Could not save settings: \(error.localizedDescription)" }
     }
     func setHostRule(host: String, connections: Int) throws {
@@ -100,6 +105,7 @@ import DownloadCore
         let connections = HostConnectionRule.resolve(url: item.url, defaultConnections: connections, rules: hostRules)
         let retryPolicy = RetryPolicy(maxRetries: maxRetries)
         let engine = engine
+        let limit = bandwidthLimit
         tokens[id] = token
         let networkBytes = networkBytes
         let cache = support.appendingPathComponent("Parts").appendingPathComponent(id.uuidString)
@@ -113,8 +119,14 @@ import DownloadCore
                     await reportRecovery(id, token: token, attempt: attempt, delay: delay)
                 }, progress: { [self] received, total in
                     await update(id, token: token, received: received, total: total)
-                }, engine: engine)
-                if tokens[id] == token, let i = items.firstIndex(where: { $0.id == id }) { items[i].status = .completed }
+                }, engine: engine, bytesPerSecond: limit > 0 ? Int64(limit) * 1024 * 1024 : nil,
+                   bandwidthTokenFile: limit > 0 ? support.appendingPathComponent("bandwidth.token") : nil)
+                if tokens[id] == token, let i = items.firstIndex(where: { $0.id == id }) {
+                    items[i].status = .completed
+                    let finished = items[i]
+                    recordChecksum(for: id, destination: finished.destination)
+                    notifyCompletion(finished)
+                }
             } catch {
                 if tokens[id] == token, let i = items.firstIndex(where: { $0.id == id }) {
                     if items[i].status == .downloading { items[i].status = .failed; items[i].error = error.localizedDescription }
@@ -170,6 +182,69 @@ import DownloadCore
         }
         items.removeAll { $0.id == id }
         save()
+    }
+    // Records a SHA-256 of each completed file in the background so integrity
+    // can be re-checked later without blocking the UI or the queue. Baseline
+    // hashing re-reads the file; for very large files the first manual
+    // verification records the checksum instead of paying that read now.
+    static let autoChecksumLimit = 8 * 1024 * 1024 * 1024
+    private func recordChecksum(for id: UUID, destination: URL) {
+        let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
+        guard size >= 0, size <= Self.autoChecksumLimit else { return }
+        Task.detached {
+            let digest = DownloadStore.sha256File(destination)
+            await MainActor.run {
+                guard let i = self.items.firstIndex(where: { $0.id == id }), self.items[i].status == .completed else { return }
+                self.items[i].checksum = digest
+                self.save()
+            }
+        }
+    }
+    nonisolated static func sha256File(_ url: URL) -> String? {
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while true {
+                guard let data = try handle.read(upToCount: 4 * 1024 * 1024), !data.isEmpty else { break }
+                hasher.update(data: data)
+            }
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch { return nil }
+    }
+    func verifyIntegrity(_ id: UUID) {
+        guard let i = items.firstIndex(where: { $0.id == id }), items[i].status == .completed else { return }
+        let expected = items[i].checksum
+        let destination = items[i].destination
+        Task.detached {
+            let actual = DownloadStore.sha256File(destination)
+            await MainActor.run {
+                guard let i = self.items.firstIndex(where: { $0.id == id }) else { return }
+                if actual == nil { self.message = "Could not read the file to verify its checksum." }
+                else if let expected, actual == expected { self.message = "Integrity verified: \(self.items[i].filename) matches its recorded checksum." }
+                else if let expected {
+                    self.items[i].error = "Checksum mismatch — the file may be corrupted."
+                    self.message = "Integrity check failed for \(self.items[i].filename)."
+                } else {
+                    // Downloads completed before checksums existed, or too large
+                    // for automatic baselines: record one now for future checks.
+                    self.items[i].checksum = actual
+                    self.save()
+                    self.message = "Checksum recorded for \(self.items[i].filename). Future checks verify against it."
+                }
+            }
+        }
+    }
+    private func notifyCompletion(_ item: DownloadItem) {
+        // Notifications require a bundled app; the isolated check harness has
+        // no bundle identifier and skips them.
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Download complete"
+        content.body = item.filename
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: item.id.uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
     func shutdown() { queueRunning = false; for id in Array(tasks.keys) { pause(id) }; save() }
 }

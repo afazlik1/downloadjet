@@ -17,8 +17,8 @@ let package = Package(
             name: "DownloadCoreChecks",
             dependencies: ["DownloadCore"],
             path: "Tests/DownloadCoreChecks",
-            exclude: ["server.py"]
+            exclude: ["server.py", "proxy.py", "tlsproxy.py"]
         )
     ],
-    swiftLanguageModes: [.v5]
+    swiftLanguageModes: [.v6]
 )

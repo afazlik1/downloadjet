@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UserNotifications
 import DownloadCore
 import UniformTypeIdentifiers
 
@@ -8,7 +9,13 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var store: DownloadStore?
-    func applicationDidFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true) }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true)
+        // Bundled builds can post completion notifications; bare executables cannot.
+        if Bundle.main.bundleIdentifier != nil {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+    }
     func applicationWillTerminate(_ notification: Notification) { MainActor.assumeIsolated { store?.shutdown() } }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
@@ -85,7 +92,10 @@ struct MainView: View {
                                     if item.status == .downloading || item.status == .queued { Button("Pause") { store.pause(item.id) } }
                                     if item.status == .paused || item.status == .failed { Button("Resume") { store.resume(item.id) } }
                                     if item.status == .waiting { Button("Start Download") { store.resume(item.id) } }
-                                    if item.status == .completed { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.destination]) } }
+                                    if item.status == .completed {
+                                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.destination]) }
+                                        Button("Verify Integrity") { store.verifyIntegrity(item.id) }
+                                    }
                                     Button("Remove from List", role: .destructive) { store.remove(item.id) }.disabled(item.status == .downloading)
                                 }
                         }
@@ -218,9 +228,10 @@ struct DownloadSettingsView: View {
             Section("Downloads") {
                 Picker("Download engine", selection: $store.engine) {
                     Text("Native").tag(DownloadEngine.urlSession)
+                    Text("Automatic").tag(DownloadEngine.automatic)
                     Text("Python (partial resume)").tag(DownloadEngine.python)
                 }
-                Text("Python requires Python 3 on the app’s PATH. Changes apply to new transfers or when you pause and resume.")
+                Text("Automatic uses the native engine except for large range-capable files, which use the Python engine's resumable staging when Python 3 is installed. Python requires Python 3.9+; changes apply to new transfers or when you pause and resume.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Default connections per file", selection: $store.connections) {
                     ForEach([1, 2, 4, 8], id: \.self) { Text("\($0)").tag($0) }
@@ -229,6 +240,12 @@ struct DownloadSettingsView: View {
                     ForEach([0, 1, 3, 5], id: \.self) { Text($0 == 0 ? "Off" : "\($0)").tag($0) }
                 }
                 Text("Temporary network failures and HTTP 408, 429, 500, 502, 503, and 504 are retried with increasing delays. Server Retry-After delays are honored up to five minutes. Pause cancels recovery immediately.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("Speed limit", selection: $store.bandwidthLimit) {
+                    Text("Off").tag(0)
+                    ForEach([1, 2, 5, 10], id: \.self) { Text("\($0) MiB/s").tag($0) }
+                }
+                Text("Caps combined download speed for transfers using the Python engine (Automatic routes large files there). The native engine is unthrottled. Pause and resume to apply a change.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Server connection limits") {

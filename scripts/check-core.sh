@@ -13,7 +13,7 @@ bin_dir=$(swift build -c release "${args[@]}" --show-bin-path)
 if [[ "$#" -eq 0 ]]; then
     check_dir="$cache_dir/store-checks"
     mkdir -p "$check_dir"
-    compiler_args=(-swift-version 5 -target "$(uname -m)-apple-macosx14.0" -O -module-cache-path "$cache_dir/modules")
+    compiler_args=(-swift-version 6 -target "$(uname -m)-apple-macosx14.0" -O -module-cache-path "$cache_dir/modules")
     # Build a self-contained module rather than depend on SwiftPM/Xcode cache layout.
     swiftc "${compiler_args[@]}" -parse-as-library -whole-module-optimization \
         -emit-module -emit-object -module-name DownloadCore Sources/DownloadCore/*.swift \

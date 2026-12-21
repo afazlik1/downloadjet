@@ -37,6 +37,7 @@ logs/
 # Download state, temporary files, and local captures
 queue.json
 preferences.json
+bandwidth.token
 Parts/
 Specs/
 manifest.json

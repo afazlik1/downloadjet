@@ -31,7 +31,7 @@ class Handler(BaseHTTPRequestHandler):
     @property
     def payload(self):
         if self.path.startswith('/tail-'): return TAIL_PAYLOAD
-        large = re.match(r"/benchmark/(?:scale|latency|resume)-(128|512|1024|52224)-", self.path)
+        large = re.match(r"/benchmark/(?:scale|latency|resume|stall|bodystall)-(128|512|1024|52224)-", self.path)
         if large: return RepeatedPayload(int(large[1]) * 1024 * 1024)
         if self.path.startswith('/benchmark/large'): return LARGE
         if self.path.startswith('/benchmark/small') or self.path == '/small': return SMALL
@@ -85,6 +85,31 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith('/benchmark/latency-'):
             time.sleep(.025)
         match = re.fullmatch(r'bytes=(\d+)-(\d+)', self.headers.get('Range', ''))
+        if self.path.startswith('/benchmark/stall-128') and match and count == 1:
+            # Hold the first range request's headers so a cancellation test can
+            # measure shutdown against a worker stalled before any Response exists.
+            time.sleep(6)
+        if self.path.startswith(('/bodystall-9', '/benchmark/bodystall-128')):
+            # Valid ranged response, 256 KiB of body, then a silent stall.
+            length = len(self.payload)
+            start, end = (map(int, match.groups()) if match else (0, length - 1))
+            self.send_response(206 if match else 200)
+            if match:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{length}')
+            self.send_header('Content-Length', str(end - start + 1))
+            self.send_header('ETag', '"version-1"')
+            if self.path.startswith('/benchmark/bodystall-128'):
+                self.send_header('Connection', 'close')
+                self.close_connection = True
+            self.end_headers()
+            try:
+                self.wfile.write(self.payload[start:start + 256 * 1024])
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            if count <= 2:
+                time.sleep(6)
+            return
         if match and self.path not in ['/plain', '/retry', '/alwaysbusy', '/cancel-retry']:
             start, end = map(int, match.groups())
             if self.path == '/tail-backoff' and end == len(self.payload) - 1 and count == 1:

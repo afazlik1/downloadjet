@@ -21,6 +21,8 @@ Progress and events are written to stdout as JSON lines; the process exits 0
 on success, 1 on failure, 130 when cancelled.
 """
 import errno
+import fcntl
+import ipaddress
 import stat
 import http.client
 import json
@@ -49,7 +51,10 @@ VERY_LARGE_RANGE = 256 * MIB
 CHECKPOINT_INTERVAL = 15  # seconds between checks for new durable progress
 READ_SIZE = 1024 * 1024
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
-USER_AGENT = "DownloadJet/0.3"
+# The app build stamps this from the repository VERSION file; development
+# runs keep this default.
+ENGINE_VERSION = "0.3.10"
+USER_AGENT = f"DownloadJet/{ENGINE_VERSION}"
 
 _cancelled = threading.Event()
 
@@ -181,38 +186,233 @@ def ranges_for(length, size):
     return [(start, min(length - 1, start + size - 1)) for start in range(0, length, size)]
 
 
+def _excluded_by(host, port, entry):
+    """Match one no_proxy entry: *, CIDR, [ipv6][:port], host[:port], or suffix."""
+    entry = entry.strip().lower()
+    if not entry:
+        return False
+    if entry == "*":
+        return True
+    if "/" in entry:
+        try:
+            network = ipaddress.ip_network(entry.replace("[", "").replace("]", ""), strict=False)
+            return ipaddress.ip_address(host) in network
+        except ValueError:
+            return False
+    entry_port = ""
+    if entry.startswith("["):
+        # Bracketed IPv6 literal, optionally with a port: [::1] or [::1]:8080.
+        closing = entry.find("]")
+        if closing == -1:
+            return False
+        entry_host = entry[1:closing]
+        remainder = entry[closing + 1:]
+        if remainder and not remainder.startswith(":"):
+            return False
+        entry_port = remainder[1:]
+    elif entry.count(":") == 1:
+        # Exactly one colon: a host:port pair (IPv6 addresses contain more).
+        entry_host, _, entry_port = entry.partition(":")
+    else:
+        # Bare host; unbracketed IPv6 addresses land here.
+        entry_host = entry
+    if entry_port and entry_port != str(port):
+        return False
+    entry_host = entry_host.rstrip(".").lstrip(".")
+    return bool(entry_host) and (host == entry_host or host.endswith("." + entry_host))
+
+
+def proxy_for_url(url):
+    """The configured HTTP proxy for a URL, honoring no_proxy exclusions.
+
+    Returns (host, port, secure) or None; `secure` means the proxy endpoint
+    itself speaks TLS (an https:// proxy value), which requires the TLS
+    handshake to happen before the CONNECT tunnel. Malformed proxy settings —
+    including invalid ports — are ignored so a bad environment variable cannot
+    break otherwise direct downloads. Exclusions support "*", CIDR networks,
+    [bracketed IPv6][:port], host[:port], and domain suffixes with optional
+    leading/trailing dots.
+    """
+    try:
+        parts = urlsplit(url)
+        name = "https_proxy" if parts.scheme == "https" else "http_proxy"
+        value = (os.environ.get(name) or os.environ.get(name.upper())
+                 or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY"))
+        if not value:
+            return None
+        host = (parts.hostname or "").lower()
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        exclusions = (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "").lower()
+        for entry in exclusions.split(","):
+            if _excluded_by(host, port, entry):
+                return None
+        if "://" not in value:
+            value = "http://" + value
+        proxy = urlsplit(value)
+        if proxy.scheme not in ("http", "https") or not proxy.hostname:
+            return None
+        secure = proxy.scheme == "https"
+        return proxy.hostname, proxy.port or (443 if secure else 80), secure
+    except ValueError:
+        # urlsplit raises on malformed netlocs and out-of-range ports.
+        return None
+
+
 class Connection:
     """A persistent HTTP connection reused across requests on the same worker.
 
     Each worker thread owns one Connection, so ranges and retries within a
     worker share a single TCP socket (matching URLSession's connection reuse)
-    while different workers still use different sockets.
+    while different workers still use different sockets. When a proxy is
+    configured, plain HTTP uses absolute-URI requests and HTTPS is tunneled
+    through CONNECT.
     """
 
-    def __init__(self, scheme, host, port, secure):
-        self.scheme = scheme
-        self.host = host
-        self.port = port
-        self.secure = secure
+    def __init__(self, url):
+        parts = urlsplit(url)
+        self.url = url
+        self.scheme = parts.scheme.lower()
+        self.host = parts.hostname
+        self.port = parts.port or (443 if self.scheme == "https" else 80)
+        self.secure = self.scheme == "https"
+        self.proxy = proxy_for_url(url)
         self._connection = None
+        self._response_socket = None
         self._lock = threading.Lock()
 
     def _connect(self):
+        if self.proxy:
+            proxy_host, proxy_port, proxy_secure = self.proxy
+            if self.secure and not proxy_secure:
+                # Plain proxy endpoint: CONNECT the tunnel first, then TLS to
+                # the origin — http.client's standard, verified tunneling.
+                connection = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=30)
+                connection.set_tunnel(self.host, self.port)
+                return connection
+            if not self.secure:
+                if proxy_secure:
+                    return http.client.HTTPSConnection(proxy_host, proxy_port, timeout=30)
+                return http.client.HTTPConnection(proxy_host, proxy_port, timeout=30)
+            # The proxy endpoint itself speaks TLS; http.client would send the
+            # CONNECT in cleartext before wrapping, so establish TLS first.
+            return self._connect_tls_proxy(proxy_host, proxy_port)
         if self.secure:
             return http.client.HTTPSConnection(self.host, self.port, timeout=30)
         return http.client.HTTPConnection(self.host, self.port, timeout=30)
 
-    def close(self):
-        with self._lock:
-            connection = self._connection
-            self._connection = None
-        if connection is None:
-            return
-        # Close the raw socket directly. HTTPConnection.close() waits for an
+    def _connect_tls_proxy(self, proxy_host, proxy_port):
+        """HTTPS target through a TLS-speaking proxy endpoint.
+
+        Handshake with the proxy, CONNECT through it, then run a second TLS
+        session to the origin through the tunnel. CPython cannot layer one
+        SSLSocket on another (wrap_socket takes over the file descriptor), so
+        the origin session uses memory BIOs and pump threads move bytes
+        between the tunnel and a socketpair handed to http.client.
+        """
+        context = ssl.create_default_context()
+        raw = socket.create_connection((proxy_host, proxy_port), timeout=30)
+        outer = context.wrap_socket(raw, server_hostname=proxy_host)
+        target = f"{self.host}:{self.port}"
+        outer.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+        response = b""
+        while not response.endswith(b"\r\n\r\n"):
+            chunk = outer.recv(4096)
+            if not chunk:
+                raise NetworkFailure("The proxy closed the connection during CONNECT.")
+            response += chunk
+        status = response.split(b"\r\n", 1)[0].decode("ascii", "replace").strip()
+        fields = status.split(" ", 2)
+        if len(fields) < 2 or fields[1] != "200":
+            raise Permanent(f"The proxy rejected the CONNECT request ({status}).")
+        # Second TLS session to the origin through the tunnel.
+        bio_in, bio_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        inner = ssl.create_default_context().wrap_bio(bio_in, bio_out, server_hostname=self.host)
+        inner_lock = threading.Lock()
+        while True:
+            try:
+                inner.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                pending = bio_out.read()
+                if pending:
+                    outer.sendall(pending)
+                chunk = outer.recv(65536)
+                if not chunk:
+                    raise NetworkFailure("The proxy closed the connection during the origin handshake.")
+                bio_in.write(chunk)
+            except ssl.SSLWantWriteError:
+                pending = bio_out.read()
+                if pending:
+                    outer.sendall(pending)
+        app_end, tunnel_end = socket.socketpair()
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=30)
+        connection.sock = app_end
+        # Abort and close paths kill the tunnel socket alongside the pair end.
+        connection.tunnel = outer
+
+        def to_origin():
+            # Plaintext from http.client -> origin TLS records -> tunnel.
+            try:
+                while True:
+                    data = tunnel_end.recv(65536)
+                    if not data:
+                        break
+                    with inner_lock:
+                        inner.write(data)
+                        pending = bio_out.read()
+                    if pending:
+                        outer.sendall(pending)
+            except (OSError, ssl.SSLError):
+                pass
+            finally:
+                try:
+                    tunnel_end.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        def to_app():
+            # Tunnel -> origin TLS records -> plaintext for http.client.
+            try:
+                while True:
+                    chunk = outer.recv(65536)
+                    if not chunk:
+                        break
+                    with inner_lock:
+                        bio_in.write(chunk)
+                        while True:
+                            try:
+                                plain = inner.read(65536)
+                            except ssl.SSLWantReadError:
+                                break
+                            except ssl.SSLZeroReturnError:
+                                return
+                            if not plain:
+                                return
+                            tunnel_end.sendall(plain)
+            except (OSError, ssl.SSLError):
+                pass
+            finally:
+                try:
+                    tunnel_end.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        threading.Thread(target=to_origin, daemon=True).start()
+        threading.Thread(target=to_app, daemon=True).start()
+        return connection
+
+    def _kill_sockets(self, connection):
+        # Close the raw sockets directly. HTTPConnection.close() waits for an
         # in-flight response to drain, which would block a losing hedge attempt
-        # that is still reading from a slow server.
-        sock = getattr(connection, "sock", None)
-        if sock is not None:
+        # that is still reading from a slow server. The TLS-proxy path attaches
+        # its tunnel socket as `tunnel` so aborts tear both layers down.
+        # HTTPConnection.getresponse() detaches its socket when the server
+        # sends Connection: close. The response's file object may still be
+        # reading from it, so retain the original socket until the next request.
+        for sock in (getattr(connection, "sock", None),
+                     self._response_socket, getattr(connection, "tunnel", None)):
+            if sock is None:
+                continue
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -221,29 +421,60 @@ class Connection:
                 sock.close()
             except OSError:
                 pass
+
+    def close(self):
+        with self._lock:
+            connection = self._connection
+            self._connection = None
+        if connection is None:
+            return
+        self._kill_sockets(connection)
+        self._response_socket = None
         try:
             connection.close()
         except OSError:
             pass
 
-    def request(self, method, path, headers):
+    def close_socket_only(self):
+        """Close the live socket without locking or pool bookkeeping.
+
+        Aborting a stalled response must never wait on the connection lock: a
+        worker blocked inside request() (for example waiting for response
+        headers) holds it, and blocking there would stall cancellation and
+        pool shutdown. The stuck request fails when its socket dies; the
+        normal close() path still retires the pooled connection.
+        """
+        connection = self._connection
+        if connection is None:
+            return
+        self._kill_sockets(connection)
+
+    def request(self, method, url, headers):
         """Send a request and return (status, headers, read, release).
 
         `read(n)` pulls body bytes; `release()` returns the socket to the pool
         or closes it when the response cannot be kept alive.
         """
         with self._lock:
-            if self._connection is None:
-                self._connection = self._connect()
             try:
-                self._connection.request(method, path, headers=headers)
+                if self._connection is None:
+                    self._connection = self._connect()
+                # A plain-HTTP proxy requires an absolute-URI request line naming
+                # the *current* request URL: a pooled connection outlives
+                # same-host redirects, so the URL it was created with can be stale.
+                # A tunneled HTTPS connection keeps the origin path.
+                target = url if (self.proxy and not self.secure) else url_path(url)
+                self._connection.request(method, target, headers=headers)
+                self._response_socket = self._connection.sock
                 response = self._connection.getresponse()
             except ssl.SSLCertVerificationError:
-                self._connection.close()
+                if self._connection is not None:
+                    self._connection.close()
                 self._connection = None
                 raise Permanent("TLS certificate verification failed.") from None
             except (OSError, http.client.HTTPException):
-                self._connection.close()
+                if self._connection is not None:
+                    self._connection.close()
                 self._connection = None
                 raise NetworkFailure("Connection failed while requesting file.") from None
         keep_alive = _is_keep_alive(response)
@@ -297,7 +528,7 @@ class Response:
         if self._closed:
             return
         self._closed = True
-        self._connection.close()
+        self._connection.close_socket_only()
 
 
 def split_url(url):
@@ -378,7 +609,7 @@ def pooled_connection(url):
     with _pool_lock:
         connection = _pool.get(key)
         if connection is None:
-            connection = Connection(scheme, host, port, secure)
+            connection = Connection(url)
             _pool[key] = connection
         return connection
 
@@ -389,6 +620,27 @@ def close_pooled_connections():
         _pool.clear()
     for connection in connections:
         connection.close()
+
+
+def abort_pooled_connections():
+    """Lock-free socket kill of every pooled connection, for cancellation.
+
+    Workers can be stalled before a Response exists — during connect or while
+    waiting for response headers — where no watchdog or live-response abort
+    reaches them. Closing raw sockets directly fails those operations at once
+    instead of waiting out socket timeouts.
+    """
+    with _pool_lock:
+        connections = list(_pool.values())
+    for connection in connections:
+        connection.close_socket_only()
+
+
+def _watch_cancellation():
+    """Abort all pooled sockets shortly after a cancellation signal arrives."""
+    while not _cancelled.wait(0.05):
+        pass
+    abort_pooled_connections()
 
 
 def open_response(url, headers=None, method="GET", redirects=5):
@@ -402,7 +654,7 @@ def open_response(url, headers=None, method="GET", redirects=5):
     for key, value in (headers or {}).items():
         if value is not None:
             request_headers[key] = value
-    raw, keep_alive = connection.request(method, url_path(url), request_headers)
+    raw, keep_alive = connection.request(method, url, request_headers)
     if raw.status in (301, 302, 303, 307, 308):
         location = raw.getheader("Location")
         connection.close()
@@ -513,12 +765,91 @@ class Eligibility:
             return index in self.receiving and index not in self.retried
 
 
+class RateLimiter:
+    """A token bucket that paces aggregate reads to a byte rate.
+
+    Workers call acquire(count) after each block; the bucket refills at the
+    configured rate, so the combined throughput of all workers stays under the
+    limit. The bucket starts empty so a transfer cannot burst at startup, and
+    the capacity holds at least one read block, so limits below the block size
+    still make progress instead of deadlocking.
+    """
+
+    def __init__(self, bytes_per_second):
+        self.rate = float(bytes_per_second)
+        self.capacity = max(self.rate, float(READ_SIZE))
+        self.tokens = 0.0
+        self.updated = time.monotonic()
+        self.lock = threading.Lock()
+
+    def acquire(self, count):
+        while True:
+            check_cancelled()
+            with self.lock:
+                now = time.monotonic()
+                self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+                self.updated = now
+                if self.tokens >= count:
+                    self.tokens -= count
+                    return
+                wait = (count - self.tokens) / self.rate
+            time.sleep(min(wait, 0.05))
+
+
+class SharedRateLimiter:
+    """A token bucket shared across engine processes through a lock file.
+
+    The app runs several Python-engine transfers concurrently, and each runs
+    in its own process, so a per-process bucket would multiply the configured
+    limit by the number of downloads. The shared file keeps the combined rate
+    under the limit. State uses the wall clock because monotonic clocks are
+    per-process; corrupt or missing state restarts from an empty bucket.
+    """
+
+    def __init__(self, path, bytes_per_second):
+        self.path = str(path)
+        self.rate = float(bytes_per_second)
+        self.capacity = max(self.rate, float(READ_SIZE))
+        self.lock = threading.Lock()
+
+    def acquire(self, count):
+        while True:
+            check_cancelled()
+            with self.lock:
+                fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    try:
+                        raw = os.pread(fd, 4096, 0)
+                        try:
+                            state = json.loads(raw) if raw else {}
+                        except ValueError:
+                            state = {}
+                        now = time.time()
+                        tokens = min(self.capacity, float(state.get("tokens", 0.0))
+                                     + max(0.0, now - float(state.get("updated", now))) * self.rate)
+                        acquired = tokens >= count
+                        if acquired:
+                            tokens -= count
+                        wait = 0.0 if acquired else (count - tokens) / self.rate
+                        payload = json.dumps({"tokens": tokens, "updated": now}).encode()
+                        os.ftruncate(fd, 0)
+                        os.pwrite(fd, payload, 0)
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+            if acquired:
+                return
+            time.sleep(min(wait, 0.05))
+
+
 def as_transient(error):
     return error if isinstance(error, (Transient, NetworkFailure)) else Permanent()
 
 
 def fetch_range(url, resolved_url, validator, length, span, staging, progress, eligibility,
-                index, policy, on_retry, stop):
+                index, policy, on_retry, stop, limiter=None):
     """Checkpoint bytes from validated responses and retry the missing suffix."""
     start, end = span
     size = end - start + 1
@@ -559,6 +890,8 @@ def fetch_range(url, resolved_url, validator, length, span, staging, progress, e
                     output.write(block)
                     received += len(block)
                     progress.update(index, received, len(block))
+                    if limiter is not None:
+                        limiter.acquire(len(block))
             if response.read(1):
                 staging.unlink(missing_ok=True)
                 raise BadResponse()
@@ -630,6 +963,9 @@ def run(spec):
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
+    # Cancellation can land while a worker is stalled before any Response
+    # exists; the monitor aborts pooled sockets so no phase can hold up exit.
+    threading.Thread(target=_watch_cancellation, daemon=True).start()
 
     check_cancelled()
     cache.mkdir(parents=True, exist_ok=True)
@@ -659,17 +995,24 @@ def run(spec):
               and validator is not None)
 
     progress = Progress(max(0, length))
+    limit = spec.get("bytesPerSecond")
+    limiter = None
+    if isinstance(limit, (int, float)) and limit > 0:
+        # Concurrent downloads each run in their own process; a shared token
+        # file keeps the configured limit combined across them.
+        token_file = spec.get("bandwidthTokenFile")
+        limiter = SharedRateLimiter(token_file, limit) if token_file else RateLimiter(limit)
     direct_write = (length > 64 * MIB and length >= 16 * MIB * connections
                     and not (cache / "manifest.json").exists())
     if ranged and direct_write:
         run_large(spec, cache, directory, destination, item_id, connections,
-                  policy, resolved_url, validator, length, progress, on_retry)
+                  policy, resolved_url, validator, length, progress, on_retry, limiter)
     elif ranged:
         run_ranged(spec, cache, directory, destination, item_id, connections,
                    tail_enabled, grace_period, policy, resolved_url, validator, length,
-                   progress, on_retry)
+                   progress, on_retry, limiter)
     else:
-        run_plain(spec, directory, destination, item_id, policy, progress, on_retry)
+        run_plain(spec, directory, destination, item_id, policy, progress, on_retry, limiter)
 
     check_cancelled()
     size = os.path.getsize(destination)
@@ -678,7 +1021,7 @@ def run(spec):
 
 
 def run_large(spec, cache, directory, destination, item_id, connections,
-              policy, resolved_url, validator, length, progress, on_retry):
+              policy, resolved_url, validator, length, progress, on_retry, limiter=None):
     """Write validated ranges directly to their offsets in one resumable file."""
     very_large = length > VERY_LARGE_THRESHOLD
     width = VERY_LARGE_RANGE if very_large else 16 * MIB
@@ -808,6 +1151,8 @@ def run_large(spec, cache, directory, destination, item_id, connections,
                         offsets[index] += count
                         view = view[count:]
                     progress.update(index, offsets[index], len(block))
+                    if limiter is not None:
+                        limiter.acquire(len(block))
                 success = True
             finally:
                 finished.set()
@@ -857,6 +1202,7 @@ def run_large(spec, cache, directory, destination, item_id, connections,
                 live = list(responses)
             for response in live:
                 response.abort()
+            abort_pooled_connections()
             pool.shutdown(wait=True, cancel_futures=True)
             save_checkpoint(offsets)
 
@@ -906,7 +1252,7 @@ def _start_watchdog(response, finished, *stops):
 
 def run_ranged(spec, cache, directory, destination, item_id, connections,
                tail_enabled, grace_period, policy, resolved_url, validator, length,
-               progress, on_retry):
+               progress, on_retry, limiter=None):
     size = chunk_size(length, connections)
     spans = ranges_for(length, size)
     manifest_path = cache / "manifest.json"
@@ -984,7 +1330,7 @@ def run_ranged(spec, cache, directory, destination, item_id, connections,
             staging_paths[attempt_id] = staging
             future = pool.submit(fetch_range, spec["url"], resolved_url, validator, length,
                                  spans[index], staging, progress, eligibility,
-                                 index, policy, on_retry, stop)
+                                 index, policy, on_retry, stop, limiter)
             futures[future] = (index, attempt_id)
             return future
 
@@ -1094,7 +1440,7 @@ def run_ranged(spec, cache, directory, destination, item_id, connections,
         assembled.unlink(missing_ok=True)
 
 
-def run_plain(spec, directory, destination, item_id, policy, progress, on_retry):
+def run_plain(spec, directory, destination, item_id, policy, progress, on_retry, limiter=None):
     staging = directory / f".downloadjet-{item_id}.tmp"
     staging.unlink(missing_ok=True)
 
@@ -1114,6 +1460,8 @@ def run_plain(spec, directory, destination, item_id, policy, progress, on_retry)
                     received += len(block)
                     output.write(block)
                     progress.update(-1, received, len(block))
+                    if limiter is not None:
+                        limiter.acquire(len(block))
             declared = response.headers.get("Content-Length")
             if declared is not None and declared.isdecimal() and received != int(declared):
                 raise NetworkFailure("Connection closed before the file completed.")

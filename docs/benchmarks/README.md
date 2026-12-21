@@ -1,5 +1,7 @@
 # Download engine performance — 0.3.0
 
+> **Historical measurements.** These numbers compare the 0.2.0 and 0.3.0 transfer engines. The current engine has changed since (adaptive direct-write staging for large files, the optional Python engine, destination-volume resumable files, and checkpoint adoption), so they describe that earlier code, not the one in this tree. Reproduce current numbers with the commands at the bottom of this page.
+
 Measured on 2026-11-05 on an Apple silicon Mac, using release builds. The baseline is the 0.2.0 transfer implementation; the optimized engine is 0.3.0. The benchmark code and data generation are in `Tests/DownloadCoreChecks/Benchmark.swift` and `server.py`.
 
 | Scenario | 0.2.0 median | 0.3.0 median | Download time reduction | TCP connections, including HEAD |

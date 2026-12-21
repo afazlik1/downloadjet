@@ -12,6 +12,8 @@ public struct DownloadItem: Identifiable, Codable, Sendable {
     public var error: String?
     public var scheduled: Date?
     public var created = Date()
+    // SHA-256 of the completed file, recorded in the background after download.
+    public var checksum: String?
     public var destination: URL { directory.appendingPathComponent(filename) }
     public var progress: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
     public var category: String {

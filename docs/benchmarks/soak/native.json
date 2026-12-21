@@ -1,0 +1,71 @@
+{
+  "engine" : "urlSession",
+  "environment" : "Loopback HTTP\/1.1, 80 ms per new TCP connection; 5 interrupted 9 MiB recovery cycles at 2 workers; 3 pause\/resume cycles at 4 workers; sustained 128 MiB and 1 GiB transfers at 4 workers; exact-byte\/SHA-256 verified; process CPU and peak memory reported for the whole run",
+  "process_cpu_seconds" : 2.805904,
+  "process_peak_memory_miB" : 2490.359375,
+  "results" : [
+    {
+      "bytes" : 9437184,
+      "MiB_per_second" : 5.4339417587451777,
+      "network_bytes" : 16515072,
+      "scenario" : "interrupted-soak-0",
+      "seconds" : 1.6562562499893829,
+      "sha256_verified" : true
+    },
+    {
+      "bytes" : 9437184,
+      "MiB_per_second" : 5.4275360617342141,
+      "network_bytes" : 16515072,
+      "scenario" : "interrupted-soak-1",
+      "seconds" : 1.658210999914445,
+      "sha256_verified" : true
+    },
+    {
+      "bytes" : 9437184,
+      "MiB_per_second" : 5.4273803197790738,
+      "network_bytes" : 16515072,
+      "scenario" : "interrupted-soak-2",
+      "seconds" : 1.6582585832802579,
+      "sha256_verified" : true
+    },
+    {
+      "bytes" : 9437184,
+      "MiB_per_second" : 5.4157236055799816,
+      "network_bytes" : 16515072,
+      "scenario" : "interrupted-soak-3",
+      "seconds" : 1.6618277917150408,
+      "sha256_verified" : true
+    },
+    {
+      "bytes" : 9437184,
+      "MiB_per_second" : 5.4374774049940564,
+      "network_bytes" : 16515072,
+      "scenario" : "interrupted-soak-4",
+      "seconds" : 1.6551792917307466,
+      "sha256_verified" : true
+    },
+    {
+      "bytes_per_cycle" : 9437184,
+      "bytes_verified" : true,
+      "cycles" : 3,
+      "scenario" : "pause-resume-cycles"
+    },
+    {
+      "bytes" : 134217728,
+      "MiB_per_second" : 476.65714384231677,
+      "network_bytes" : 134217728,
+      "scenario" : "sustained-128",
+      "seconds" : 0.26853683334775269,
+      "sha256_verified" : true
+    },
+    {
+      "bytes" : 1073741824,
+      "MiB_per_second" : 1719.4516252070032,
+      "network_bytes" : 1073741824,
+      "scenario" : "sustained-1024",
+      "seconds" : 0.59553870838135481,
+      "sha256_verified" : true
+    }
+  ],
+  "total_bytes" : 1255145472
+}

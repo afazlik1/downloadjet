@@ -1,7 +1,9 @@
 import Foundation
 import DownloadCore
 
-final class DownloadCoreTests {
+// The check harness runs its tests sequentially from a single task, so the
+// mutable fixture state never crosses isolation boundaries in practice.
+final class DownloadCoreTests: @unchecked Sendable {
     var server: Process!
     var root: URL!
     var base: URL!
@@ -54,7 +56,7 @@ final class DownloadCoreTests {
         XCTAssertEqual(restored.first?.directory, item.directory)
         XCTAssertEqual(try AppStorage.prepare(in: applicationSupport), directory)
         let cache = directory.appendingPathComponent("Parts").appendingPathComponent(item.id.uuidString)
-        try await Transfer.run(item: item, cache: cache, engine: DownloadCoreTests.engine) { _, _ in }
+        try await Transfer.run(item: item, cache: cache, progress: { _, _ in }, engine: DownloadCoreTests.engine)
         XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertFalse(log.contains("bytes=0-4194303"))
@@ -136,7 +138,7 @@ final class DownloadCoreTests {
     func testParallelDownloadIsByteExact() async throws {
         let item = item("range")
         let network = NetworkByteCounter()
-        try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), receivedBytes: { network.add($0) }, engine: DownloadCoreTests.engine) { _, _ in }
+        try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), receivedBytes: { network.add($0) }, progress: { _, _ in }, engine: DownloadCoreTests.engine)
         XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         XCTAssertEqual(network.total, Int64(expected.count))
     }
@@ -144,21 +146,21 @@ final class DownloadCoreTests {
         for path in ["plain", "nohead"] {
             let item = item(path)
             let network = NetworkByteCounter()
-            try await Transfer.run(item: item, cache: root.appendingPathComponent(path), receivedBytes: { network.add($0) }, engine: DownloadCoreTests.engine) { _, _ in }
+            try await Transfer.run(item: item, cache: root.appendingPathComponent(path), receivedBytes: { network.add($0) }, progress: { _, _ in }, engine: DownloadCoreTests.engine)
             XCTAssertEqual(try Data(contentsOf: item.destination), expected)
             XCTAssertEqual(network.total, Int64(expected.count))
         }
     }
     func testInvalidRangeDoesNotPublishFile() async throws {
         let item = item("bad")
-        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), engine: DownloadCoreTests.engine) { _, _ in }; XCTFail("Expected rejection") } catch {}
+        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), progress: { _, _ in }, engine: DownloadCoreTests.engine); XCTFail("Expected rejection") } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
     }
     func testDestinationIsNeverOverwritten() async throws {
         let item = item("range")
         try FileManager.default.createDirectory(at: item.directory, withIntermediateDirectories: true)
         try Data("keep me".utf8).write(to: item.destination)
-        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), engine: DownloadCoreTests.engine) { _, _ in }; XCTFail("Expected collision") } catch {}
+        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), progress: { _, _ in }, engine: DownloadCoreTests.engine); XCTFail("Expected collision") } catch {}
         XCTAssertEqual(try String(contentsOf: item.destination, encoding: .utf8), "keep me")
     }
     func testResumeFromCompletedChunk() async throws {
@@ -168,7 +170,7 @@ final class DownloadCoreTests {
         try JSONSerialization.data(withJSONObject: manifest).write(to: cache.appendingPathComponent("manifest.json"))
         try expected.prefix(4 * 1024 * 1024).write(to: cache.appendingPathComponent("0.part"))
         let network = NetworkByteCounter()
-        try await Transfer.run(item: item, cache: cache, receivedBytes: { network.add($0) }, engine: DownloadCoreTests.engine) { _, _ in }
+        try await Transfer.run(item: item, cache: cache, receivedBytes: { network.add($0) }, progress: { _, _ in }, engine: DownloadCoreTests.engine)
         XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         XCTAssertEqual(network.total, Int64(expected.count - 4 * 1024 * 1024))
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
@@ -287,20 +289,300 @@ final class DownloadCoreTests {
         let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: cache.appendingPathComponent("manifest.json")))
         XCTAssertEqual(manifest.resolvedURL, base.appendingPathComponent("range"))
     }
+    func testPythonEngineHonorsProxyEnvironment() async throws {
+        // The engine must route plain HTTP through the configured proxy,
+        // resolve same-host redirects through it, and honor no_proxy exclusions.
+        let log = root.appendingPathComponent("proxy.log")
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let engineScript = fixture.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/DownloadCore/download_engine.py")
+        guard let interpreter = Transfer.pythonInterpreter else { throw DownloadError.invalidResponse }
+
+        // no_proxy=* excludes every host; CIDR, host:port, trailing-dot, and
+        // malformed proxy values follow the same ignore-or-exclude rules.
+        var excludeEnv = ProcessInfo.processInfo.environment
+        excludeEnv["no_proxy"] = "*"
+        excludeEnv["PYTHONPATH"] = engineScript.deletingLastPathComponent().path
+        let exclusion = Process()
+        exclusion.executableURL = interpreter
+        exclusion.arguments = ["-c", """
+        import os, download_engine as de
+        os.environ['no_proxy'] = ''
+        os.environ['http_proxy'] = 'http://proxy:8080'
+        assert de.proxy_for_url('http://example.com/a') == ('proxy', 8080, False)
+        os.environ['no_proxy'] = '*'
+        assert de.proxy_for_url('http://example.com/a') is None
+        os.environ['no_proxy'] = '10.0.0.0/8'
+        assert de.proxy_for_url('http://10.1.2.3/a') is None
+        assert de.proxy_for_url('http://11.1.2.3/a') == ('proxy', 8080, False)
+        os.environ['no_proxy'] = '::1'
+        assert de.proxy_for_url('http://[::1]:80/a') is None
+        os.environ['no_proxy'] = '[::1]:80'
+        assert de.proxy_for_url('http://[::1]:80/a') is None
+        os.environ['no_proxy'] = '[::1]:8080'
+        assert de.proxy_for_url('http://[::1]:80/a') is not None
+        os.environ['no_proxy'] = 'fd00::/8'
+        assert de.proxy_for_url('http://[fd00::1]/a') is None
+        os.environ['no_proxy'] = 'example.com:80'
+        assert de.proxy_for_url('http://example.com/a') is None
+        os.environ['no_proxy'] = 'example.com.'
+        assert de.proxy_for_url('http://example.com/a') is None
+        os.environ['no_proxy'] = ''
+        os.environ['https_proxy'] = 'https://proxy:8443'
+        assert de.proxy_for_url('https://example.com/a') == ('proxy', 8443, True)
+        os.environ['https_proxy'] = 'http://proxy:8443'
+        assert de.proxy_for_url('https://example.com/a') == ('proxy', 8443, False)
+        os.environ['https_proxy'] = 'https://proxy'
+        assert de.proxy_for_url('https://example.com/a') == ('proxy', 443, True)
+        del os.environ['https_proxy']
+        os.environ['http_proxy'] = 'http://proxy'
+        assert de.proxy_for_url('http://example.com/a') == ('proxy', 80, False)
+        os.environ['http_proxy'] = 'http://proxy:99999'
+        assert de.proxy_for_url('http://example.com/a') is None
+        os.environ['http_proxy'] = 'http://proxy:notaport'
+        assert de.proxy_for_url('http://example.com/a') is None
+        os.environ['http_proxy'] = 'socks5://proxy:1080'
+        assert de.proxy_for_url('http://example.com/a') is None
+        """]
+        exclusion.environment = excludeEnv
+        exclusion.standardError = FileHandle.nullDevice
+        try exclusion.run()
+        exclusion.waitUntilExit()
+        XCTAssertEqual(exclusion.terminationStatus, 0)
+
+        let proxy = Process()
+        proxy.executableURL = interpreter
+        proxy.arguments = [fixture.appendingPathComponent("proxy.py").path, log.path]
+        let proxyPipe = Pipe()
+        proxy.standardOutput = proxyPipe
+        proxy.standardError = FileHandle.nullDevice
+        try proxy.run()
+        defer { proxy.terminate() }
+        let port = String(decoding: proxyPipe.fileHandleForReading.availableData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !port.isEmpty else { fatalError("Proxy fixture did not start") }
+        func runEngine(_ spec: [String: Any]) throws -> Int32 {
+            let engine = Process()
+            engine.executableURL = interpreter
+            engine.arguments = ["-u", engineScript.path, "-"]
+            var environment = ProcessInfo.processInfo.environment
+            environment["HTTP_PROXY"] = "http://127.0.0.1:\(port)"
+            engine.environment = environment
+            let input = Pipe(), events = Pipe(), problems = Pipe()
+            engine.standardInput = input
+            engine.standardOutput = events
+            engine.standardError = problems
+            try engine.run()
+            try input.fileHandleForWriting.write(contentsOf: try JSONSerialization.data(withJSONObject: spec))
+            try? input.fileHandleForWriting.close()
+            engine.waitUntilExit()
+            _ = try? events.fileHandleForReading.readToEnd()
+            _ = try? problems.fileHandleForReading.readToEnd()
+            return engine.terminationStatus
+        }
+        let item = item("range")
+        let spec: [String: Any] = ["id": item.id.uuidString, "url": item.url.absoluteString, "filename": item.filename,
+                                   "directory": item.directory.path, "cache": root.appendingPathComponent("cache").path,
+                                   "connections": 2,
+                                   "retryPolicy": ["maxRetries": 0, "baseDelay": 0.01, "maxDelay": 0.02],
+                                   "tailRecovery": ["enabled": true, "gracePeriod": 2]]
+        XCTAssertEqual(try runEngine(spec), 0)
+        XCTAssertEqual(try Data(contentsOf: item.destination), expected)
+
+        // A same-host redirect must resolve through the pooled proxy connection
+        // without re-requesting the stale connection URL.
+        let redirected = DownloadItem(url: base.appendingPathComponent("redirect"), directory: root.appendingPathComponent("output-redirect"))
+        let redirectSpec: [String: Any] = ["id": redirected.id.uuidString, "url": redirected.url.absoluteString, "filename": redirected.filename,
+                                           "directory": redirected.directory.path, "cache": root.appendingPathComponent("cache-redirect").path,
+                                           "connections": 2,
+                                           "retryPolicy": ["maxRetries": 0, "baseDelay": 0.01, "maxDelay": 0.02],
+                                           "tailRecovery": ["enabled": true, "gracePeriod": 2]]
+        XCTAssertEqual(try runEngine(redirectSpec), 0)
+        XCTAssertEqual(try Data(contentsOf: redirected.destination), expected)
+
+        let proxyLog = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertTrue(proxyLog.contains("/range"))
+    }
+    func testPythonLargeFileCancellationUnblocksStalledWorker() async throws {
+        // A worker stalled waiting for response headers holds no Response and
+        // no watchdog; the engine's cancellation monitor must abort its socket
+        // promptly instead of waiting out the server's 6-second stall.
+        guard Transfer.pythonRuntimeAvailable else { throw DownloadError.invalidResponse }
+        let item = item("benchmark/stall-128-file")
+        let task = Task {
+            try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), connections: 1,
+                                   retryPolicy: RetryPolicy(maxRetries: 0),
+                                   progress: { _, _ in }, engine: .python)
+        }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        let start = ProcessInfo.processInfo.systemUptime
+        task.cancel()
+        do { try await task.value; XCTFail("Expected cancellation") } catch {}
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        XCTAssertTrue(elapsed < 3.0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
+    }
+    func testPythonEngineSpeedLimitIsCombinedAcrossDownloads() async throws {
+        // Two concurrent engine processes share one token file: 2 x 9 MiB at
+        // 8 MiB/s combined cannot finish faster than ~2.25 s, while per-process
+        // limiters would finish each download in ~1.2 s.
+        guard let interpreter = Transfer.pythonInterpreter else { throw DownloadError.invalidResponse }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let engineScript = fixture.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/DownloadCore/download_engine.py")
+        let tokenFile = root.appendingPathComponent("bandwidth.token")
+        var engines: [Process] = []
+        let start = ProcessInfo.processInfo.systemUptime
+        for index in 0..<2 {
+            let directory = root.appendingPathComponent("limited-\(index)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let spec: [String: Any] = ["id": "shared-\(index)", "url": base.appendingPathComponent("range").absoluteString,
+                                       "filename": "file.bin", "directory": directory.path,
+                                       "cache": root.appendingPathComponent("cache-\(index)").path,
+                                       "connections": 1, "bytesPerSecond": 8 * 1024 * 1024,
+                                       "bandwidthTokenFile": tokenFile.path,
+                                       "retryPolicy": ["maxRetries": 0, "baseDelay": 0.01, "maxDelay": 0.02],
+                                       "tailRecovery": ["enabled": true, "gracePeriod": 2]]
+            let engine = Process()
+            engine.executableURL = interpreter
+            engine.arguments = ["-u", engineScript.path, "-"]
+            let input = Pipe()
+            engine.standardInput = input
+            engine.standardOutput = FileHandle.nullDevice
+            engine.standardError = FileHandle.nullDevice
+            try engine.run()
+            try input.fileHandleForWriting.write(contentsOf: try JSONSerialization.data(withJSONObject: spec))
+            try? input.fileHandleForWriting.close()
+            engines.append(engine)
+        }
+        for engine in engines { engine.waitUntilExit() }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        for engine in engines { XCTAssertEqual(engine.terminationStatus, 0) }
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("limited-0/file.bin")), expected)
+        XCTAssertTrue(elapsed >= 2.0)
+    }
+    func testPythonEngineHonorsBandwidthLimit() async throws {
+        // The engine paces aggregate reads to the configured byte rate.
+        let item = item("range")
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let engineScript = fixture.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/DownloadCore/download_engine.py")
+        guard let interpreter = Transfer.pythonInterpreter else { throw DownloadError.invalidResponse }
+        let spec: [String: Any] = ["id": item.id.uuidString, "url": item.url.absoluteString, "filename": item.filename,
+                                   "directory": item.directory.path, "cache": root.appendingPathComponent("cache").path,
+                                   "connections": 1, "bytesPerSecond": 8 * 1024 * 1024,
+                                   "retryPolicy": ["maxRetries": 0, "baseDelay": 0.01, "maxDelay": 0.02],
+                                   "tailRecovery": ["enabled": true, "gracePeriod": 2]]
+        let engine = Process()
+        engine.executableURL = interpreter
+        engine.arguments = ["-u", engineScript.path, "-"]
+        let input = Pipe(), events = Pipe(), problems = Pipe()
+        engine.standardInput = input
+        engine.standardOutput = events
+        engine.standardError = problems
+        try engine.run()
+        try input.fileHandleForWriting.write(contentsOf: try JSONSerialization.data(withJSONObject: spec))
+        try? input.fileHandleForWriting.close()
+        let start = ProcessInfo.processInfo.systemUptime
+        engine.waitUntilExit()
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        XCTAssertEqual(engine.terminationStatus, 0)
+        XCTAssertEqual(try Data(contentsOf: item.destination), expected)
+        // 9 MiB at 8 MiB/s needs at least ~1.1 s; allow scheduling slack below.
+        XCTAssertTrue(elapsed >= 0.9)
+    }
+    func testPythonEngineDownloadsWithEncryptedProxy() async throws {
+        // HTTPS through a TLS-speaking proxy endpoint: the engine handshakes
+        // with the proxy, CONNECTs through it, then runs a second TLS session
+        // to the origin through the tunnel.
+        guard let interpreter = Transfer.pythonInterpreter else { throw DownloadError.invalidResponse }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let engineScript = fixture.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/DownloadCore/download_engine.py")
+        let cert = root.appendingPathComponent("cert.pem")
+        let key = root.appendingPathComponent("key.pem")
+        let openssl = Process()
+        openssl.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        openssl.arguments = ["req", "-x509", "-newkey", "rsa:2048", "-keyout", key.path, "-out", cert.path,
+                             "-days", "1", "-nodes", "-subj", "/CN=localhost",
+                             "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"]
+        openssl.standardError = FileHandle.nullDevice
+        try openssl.run()
+        openssl.waitUntilExit()
+        XCTAssertEqual(openssl.terminationStatus, 0)
+        let server = Process()
+        server.executableURL = interpreter
+        server.arguments = [fixture.appendingPathComponent("tlsproxy.py").path, cert.path, key.path, "tls"]
+        let pipe = Pipe()
+        server.standardOutput = pipe
+        server.standardError = FileHandle.nullDevice
+        try server.run()
+        defer { server.terminate() }
+        let ports = String(decoding: pipe.fileHandleForReading.availableData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").map(String.init)
+        guard ports.count == 2 else { fatalError("TLS fixture did not start") }
+        guard let url = URL(string: "https://127.0.0.1:\(ports[0])/file") else { throw DownloadError.invalidURL }
+        func download(_ url: URL, proxyPort: String, name: String, expected: Data) throws {
+            let item = DownloadItem(url: url, directory: root.appendingPathComponent("output-\(name)"))
+            let spec: [String: Any] = ["id": item.id.uuidString, "url": item.url.absoluteString, "filename": item.filename,
+                                       "directory": item.directory.path, "cache": root.appendingPathComponent("cache-\(name)").path,
+                                       "connections": 2,
+                                       "retryPolicy": ["maxRetries": 2, "baseDelay": 0.05, "maxDelay": 0.1],
+                                       "tailRecovery": ["enabled": true, "gracePeriod": 2]]
+            let engine = Process()
+            engine.executableURL = interpreter
+            engine.arguments = ["-u", engineScript.path, "-"]
+            var environment = ProcessInfo.processInfo.environment
+            environment["https_proxy"] = "https://127.0.0.1:\(proxyPort)"
+            environment["http_proxy"] = "https://127.0.0.1:\(proxyPort)"
+            environment.removeValue(forKey: "no_proxy")
+            environment.removeValue(forKey: "NO_PROXY")
+            environment["SSL_CERT_FILE"] = cert.path
+            engine.environment = environment
+            let input = Pipe()
+            engine.standardInput = input
+            engine.standardOutput = FileHandle.nullDevice
+            engine.standardError = FileHandle.nullDevice
+            try engine.run()
+            try input.fileHandleForWriting.write(contentsOf: try JSONSerialization.data(withJSONObject: spec))
+            try? input.fileHandleForWriting.close()
+            engine.waitUntilExit()
+            XCTAssertEqual(engine.terminationStatus, 0)
+            XCTAssertEqual(try Data(contentsOf: item.destination), expected)
+        }
+        let tlsExpected = Data((0..<(2 * 1024 * 1024)).map { UInt8($0 % 256) })
+        try download(url, proxyPort: ports[1], name: "tls", expected: tlsExpected)
+
+        // An ordinary HTTP target still requires TLS to the proxy itself.
+        let proxy = Process()
+        proxy.executableURL = interpreter
+        let proxyLog = root.appendingPathComponent("tls-forward.log")
+        proxy.arguments = [fixture.appendingPathComponent("proxy.py").path, proxyLog.path, cert.path, key.path]
+        let proxyPipe = Pipe()
+        proxy.standardOutput = proxyPipe
+        proxy.standardError = FileHandle.nullDevice
+        try proxy.run()
+        defer { proxy.terminate() }
+        let proxyPort = String(decoding: proxyPipe.fileHandleForReading.availableData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(!proxyPort.isEmpty)
+        try download(base.appendingPathComponent("range"), proxyPort: proxyPort, name: "http-via-tls", expected: expected)
+        XCTAssertTrue(try String(contentsOf: proxyLog, encoding: .utf8).contains("GET http://"))
+    }
     func testChangedValidatorDiscardsCachedChunks() async throws {
         let item = item("range"), cache = root.appendingPathComponent("cache")
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         let manifest: [String: Any] = ["url": item.url.absoluteString, "length": 9 * 1024 * 1024, "validator": "old-version", "chunkSize": 4 * 1024 * 1024]
         try JSONSerialization.data(withJSONObject: manifest).write(to: cache.appendingPathComponent("manifest.json"))
         try Data(repeating: 42, count: 4 * 1024 * 1024).write(to: cache.appendingPathComponent("0.part"))
-        try await Transfer.run(item: item, cache: cache, engine: DownloadCoreTests.engine) { _, _ in }
+        try await Transfer.run(item: item, cache: cache, progress: { _, _ in }, engine: DownloadCoreTests.engine)
         XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertTrue(log.contains("bytes=0-"))
     }
     func testHTTPFailureDoesNotPublishFile() async throws {
         let item = item("missing")
-        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), engine: DownloadCoreTests.engine) { _, _ in }; XCTFail("Expected HTTP error") } catch {}
+        do { try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), progress: { _, _ in }, engine: DownloadCoreTests.engine); XCTFail("Expected HTTP error") } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
     }
     func testRecoveryPolicy() throws {
@@ -316,6 +598,46 @@ final class DownloadCoreTests {
         XCTAssertTrue(policy.delay(for: URLError(.serverCertificateUntrusted), retry: 1) == nil)
         XCTAssertTrue(policy.delay(for: URLError(.timedOut), retry: 4) == nil)
     }
+    func testPythonInterpreterDiscovery() {
+        // The suite's fixtures already require Python 3, so discovery must find
+        // a working interpreter instead of failing cryptically at spawn time.
+        XCTAssertTrue(Transfer.pythonInterpreter != nil)
+    }
+    func testAutomaticEngineSelectionRules() {
+        // Automatic mode routes only large, range-capable files with a working
+        // Python runtime; everything else stays on the native engine.
+        XCTAssertTrue(Transfer.automaticRoutesToPython(ranged: true, length: 65 * 1024 * 1024, pythonAvailable: true))
+        XCTAssertTrue(Transfer.automaticRoutesToPython(ranged: true, length: 128 * 1024 * 1024, pythonAvailable: true))
+        XCTAssertFalse(Transfer.automaticRoutesToPython(ranged: false, length: 128 * 1024 * 1024, pythonAvailable: true))
+        XCTAssertFalse(Transfer.automaticRoutesToPython(ranged: true, length: 64 * 1024 * 1024, pythonAvailable: true))
+        XCTAssertFalse(Transfer.automaticRoutesToPython(ranged: true, length: 128 * 1024 * 1024, pythonAvailable: false))
+    }
+    func testAutomaticEngineSelectsPythonForLargeFiles() async throws {
+        // Automatic mode routes the 128 MiB range-capable fixture to the Python
+        // engine: the interrupted fixture drops the first connection, and the
+        // Python engine's error type proves the route. The resumed run then
+        // completes byte-exactly through Python's durable staging.
+        let item = item("benchmark/resume-128-auto")
+        let cache = root.appendingPathComponent("cache")
+        do {
+            try await Transfer.run(item: item, cache: cache, connections: 1,
+                                   retryPolicy: RetryPolicy(maxRetries: 0),
+                                   progress: { _, _ in }, engine: .automatic)
+            XCTFail("Expected connection drop")
+        } catch is PythonTransferError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
+        let network = NetworkByteCounter()
+        try await Transfer.run(item: item, cache: cache, connections: 1,
+                               receivedBytes: { network.add($0) },
+                               progress: { _, _ in }, engine: .automatic)
+        let received = try Data(contentsOf: item.destination, options: .mappedIfSafe)
+        let block = Data((0..<(1024 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        XCTAssertEqual(received.count, 128 * block.count)
+        for offset in stride(from: 0, to: received.count, by: block.count) {
+            XCTAssertEqual(received[offset..<(offset + block.count)], block)
+        }
+        XCTAssertEqual(network.total, Int64(127 * block.count))
+    }
     func testHostConnectionRules() throws {
         let rule = try HostConnectionRule(host: " DOWNLOADS.Example.com ", connections: 2)
         XCTAssertEqual(HostConnectionRule.resolve(url: URL(string: "https://downloads.example.com/a")!, defaultConnections: 8, rules: [rule]), 2)
@@ -326,21 +648,22 @@ final class DownloadCoreTests {
     func testTemporaryFailuresRecover() async throws {
         for path in ["retry", "retry-chunks"] {
             let item = item(path)
-            try await Transfer.run(item: item, cache: root.appendingPathComponent(path), retryPolicy: RetryPolicy(maxRetries: 3, baseDelay: 0.01, maxDelay: 0.02), engine: DownloadCoreTests.engine) { _, _ in }
+            try await Transfer.run(item: item, cache: root.appendingPathComponent(path), retryPolicy: RetryPolicy(maxRetries: 3, baseDelay: 0.01, maxDelay: 0.02), progress: { _, _ in }, engine: DownloadCoreTests.engine)
             XCTAssertEqual(try Data(contentsOf: item.destination), expected)
         }
     }
     func testRetryBudgetAndCancellation() async throws {
         let item = item("alwaysbusy")
         do {
-            try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), retryPolicy: RetryPolicy(maxRetries: 2, baseDelay: 0.01, maxDelay: 0.02), engine: DownloadCoreTests.engine) { _, _ in }
+            try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), retryPolicy: RetryPolicy(maxRetries: 2, baseDelay: 0.01, maxDelay: 0.02), progress: { _, _ in }, engine: DownloadCoreTests.engine)
             XCTFail("Expected exhausted retry budget")
         } catch { XCTAssertEqual((error as? HTTPStatusError)?.status, 503) }
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertEqual(log.components(separatedBy: "/alwaysbusy full").count - 1, 3)
         let cancelling = self.item("cancel-retry")
+        let cancelCache = root.appendingPathComponent("cancel")
         let task = Task {
-            try await Transfer.run(item: cancelling, cache: root.appendingPathComponent("cancel"), retryPolicy: RetryPolicy(baseDelay: 10), engine: DownloadCoreTests.engine) { _, _ in }
+            try await Transfer.run(item: cancelling, cache: cancelCache, retryPolicy: RetryPolicy(baseDelay: 10), progress: { _, _ in }, engine: DownloadCoreTests.engine)
         }
         try await Task.sleep(nanoseconds: 150_000_000)
         task.cancel()
@@ -353,7 +676,7 @@ final class DownloadCoreTests {
         XCTAssertEqual(Transfer.chunkSize(length: 1, connections: 8), 256 * 1024)
         XCTAssertTrue(Transfer.chunkSize(length: Int64.max, connections: 8) <= 4 * 1024 * 1024)
         let item = item("small")
-        try await Transfer.run(item: item, cache: root.appendingPathComponent("small-cache"), connections: 4, engine: DownloadCoreTests.engine) { _, _ in }
+        try await Transfer.run(item: item, cache: root.appendingPathComponent("small-cache"), connections: 4, progress: { _, _ in }, engine: DownloadCoreTests.engine)
         XCTAssertEqual(try Data(contentsOf: item.destination), Data(expected.prefix(2 * 1024 * 1024)))
         let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
         XCTAssertEqual(log.split(separator: "\n").filter { $0.hasPrefix("/small bytes=") }.count, 4)
@@ -361,7 +684,7 @@ final class DownloadCoreTests {
     func testConnectionLimitsAndReuse() async throws {
         for workers in [1, 2, 4, 8] {
             let item = item("workers-\(workers)")
-            try await Transfer.run(item: item, cache: root.appendingPathComponent("workers-cache"), connections: workers, engine: DownloadCoreTests.engine) { _, _ in }
+            try await Transfer.run(item: item, cache: root.appendingPathComponent("workers-cache"), connections: workers, progress: { _, _ in }, engine: DownloadCoreTests.engine)
             XCTAssertEqual(try Data(contentsOf: item.destination), expected)
             let log = try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
             let rows = log.split(separator: "\n").filter { $0.hasPrefix("/workers-\(workers) bytes=") }
@@ -381,7 +704,7 @@ final class DownloadCoreTests {
     func testSlowTailRecoveryAndProgress() async throws {
         let item = item("tail-straggler"), recorder = TransferRecorder()
         let start = ProcessInfo.processInfo.systemUptime
-        try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), phase: { await recorder.phase($0) }, engine: DownloadCoreTests.engine) { received, total in await recorder.progress(received, total) }
+        try await Transfer.run(item: item, cache: root.appendingPathComponent("cache"), connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), phase: { await recorder.phase($0) }, progress: { received, total in await recorder.progress(received, total) }, engine: DownloadCoreTests.engine)
         XCTAssertTrue(ProcessInfo.processInfo.systemUptime - start < 2)
         XCTAssertEqual(try Data(contentsOf: item.destination), tailExpected)
         let events = await recorder.snapshot()
@@ -402,7 +725,7 @@ final class DownloadCoreTests {
         let source = tailExpected
         try source.prefix(4 * 1024 * 1024).write(to: cache.appendingPathComponent("0.part"))
         try source.subdata(in: (4 * 1024 * 1024)..<(8 * 1024 * 1024)).write(to: cache.appendingPathComponent("1.part"))
-        try await Transfer.run(item: item, cache: cache, connections: 2, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), engine: DownloadCoreTests.engine) { _, _ in }
+        try await Transfer.run(item: item, cache: cache, connections: 2, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), progress: { _, _ in }, engine: DownloadCoreTests.engine)
         XCTAssertEqual(try Data(contentsOf: item.destination), source)
         let rows = try requestRows("tail-resumed")
         XCTAssertEqual(rows.count, 2)
@@ -413,7 +736,7 @@ final class DownloadCoreTests {
         let (events, continuation) = AsyncStream<TransferPhase>.makeStream()
         let task = Task {
             defer { continuation.finish() }
-            try await Transfer.run(item: item, cache: cache, connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), phase: { continuation.yield($0) }, engine: DownloadCoreTests.engine) { _, _ in }
+            try await Transfer.run(item: item, cache: cache, connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), phase: { continuation.yield($0) }, progress: { _, _ in }, engine: DownloadCoreTests.engine)
         }
         for await phase in events {
             if phase == .recoveringSlowRange { task.cancel(); break }
@@ -429,7 +752,7 @@ final class DownloadCoreTests {
     func testInvalidTailBackupRejected() async throws {
         let item = item("tail-invalid-backup"), cache = root.appendingPathComponent("cache")
         do {
-            try await Transfer.run(item: item, cache: cache, connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), engine: DownloadCoreTests.engine) { _, _ in }
+            try await Transfer.run(item: item, cache: cache, connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.1), progress: { _, _ in }, engine: DownloadCoreTests.engine)
             XCTFail("Malformed backup must not be accepted")
         } catch { XCTAssertTrue(error is DownloadError) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
@@ -438,14 +761,14 @@ final class DownloadCoreTests {
     }
     func testSingleConnectionAndRetryAfterRespected() async throws {
         let serial = item("tail-serial")
-        try await Transfer.run(item: serial, cache: root.appendingPathComponent("serial"), connections: 1, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.05), engine: DownloadCoreTests.engine) { _, _ in }
+        try await Transfer.run(item: serial, cache: root.appendingPathComponent("serial"), connections: 1, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.05), progress: { _, _ in }, engine: DownloadCoreTests.engine)
         XCTAssertEqual(try Data(contentsOf: serial.destination), tailExpected)
         let rows = try requestRows("tail-serial")
         XCTAssertEqual(rows.count, 3)
         XCTAssertTrue(rows.allSatisfy { activeCount($0) == 1 })
         let limited = item("tail-backoff"), recorder = TransferRecorder()
         let start = ProcessInfo.processInfo.systemUptime
-        try await Transfer.run(item: limited, cache: root.appendingPathComponent("backoff"), connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.05), phase: { await recorder.phase($0) }, engine: DownloadCoreTests.engine) { _, _ in }
+        try await Transfer.run(item: limited, cache: root.appendingPathComponent("backoff"), connections: 4, tailRecovery: TailRecoveryPolicy(gracePeriod: 0.05), phase: { await recorder.phase($0) }, progress: { _, _ in }, engine: DownloadCoreTests.engine)
         XCTAssertTrue(ProcessInfo.processInfo.systemUptime - start >= 1)
         XCTAssertEqual(try Data(contentsOf: limited.destination), tailExpected)
         let limitedRows = try requestRows("tail-backoff").filter { $0.contains("-9437183 ") }
@@ -462,10 +785,35 @@ final class DownloadCoreTests {
     }
     func testCancellationDoesNotPublishFile() async throws {
         let item = item("slow"), cache = root.appendingPathComponent("cache")
-        let task = Task { try await Transfer.run(item: item, cache: cache, engine: DownloadCoreTests.engine) { _, _ in } }
+        let task = Task { try await Transfer.run(item: item, cache: cache, progress: { _, _ in }, engine: DownloadCoreTests.engine) }
         try await Task.sleep(nanoseconds: 120_000_000); task.cancel()
         do { try await task.value; XCTFail("Expected cancellation") } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
+    }
+    func testCancellationUnblocksStalledResponseBody() async throws {
+        // A worker stalled mid-body (256 KiB sent, then silence) must unblock
+        // promptly on cancellation instead of waiting out the server stall.
+        // Runs against both engines: the Python cancellation monitor and
+        // URLSession task cancellation must each abort within seconds.
+        for path in ["bodystall-9", "benchmark/bodystall-128-close"] {
+            let item = item(path)
+            let network = NetworkByteCounter()
+            let task = Task {
+                try await Transfer.run(item: item, cache: root.appendingPathComponent(item.id.uuidString), connections: 1,
+                                       retryPolicy: RetryPolicy(maxRetries: 0),
+                                       receivedBytes: { network.add($0) }, progress: { _, _ in }, engine: DownloadCoreTests.engine)
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + 3
+            while network.total == 0 && ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            XCTAssertTrue(network.total > 0)
+            let start = ProcessInfo.processInfo.systemUptime
+            task.cancel()
+            do { try await task.value; XCTFail("Expected cancellation") } catch {}
+            XCTAssertTrue(ProcessInfo.processInfo.systemUptime - start < 3.0)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: item.destination.path))
+        }
     }
 }
 
@@ -478,6 +826,7 @@ private func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T) 
 @main struct CoreChecks {
     static func main() async throws {
         if CommandLine.arguments.contains("--tail-benchmark") { try await runTailBenchmark(); return }
+        if CommandLine.arguments.contains("--soak") { try await runSoakBenchmark(); return }
         if CommandLine.arguments.contains("--benchmark") { try await runPerformanceBenchmark(); return }
         let suite = DownloadCoreTests()
         try suite.setUpWithError()
@@ -500,12 +849,16 @@ private func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T) 
         try reset(); try await suite.testDestinationIsNeverOverwritten(); print("PASS destination collision")
         try reset(); try await suite.testResumeFromCompletedChunk(); print("PASS saved chunk resume")
         try reset(); try await suite.testCancellationDoesNotPublishFile(); print("PASS cancellation")
+        try reset(); try await suite.testCancellationUnblocksStalledResponseBody(); print("PASS cancellation unblocks a mid-body stalled response promptly")
         try reset(); try await suite.testChangedValidatorDiscardsCachedChunks(); print("PASS changed validator invalidates chunks")
         try reset(); try await suite.testHTTPFailureDoesNotPublishFile(); print("PASS HTTP failure")
         try suite.testRecoveryPolicy(); print("PASS retry policy, Retry-After, and permanent failures")
         try suite.testHostConnectionRules(); print("PASS exact-host connection rules")
+        suite.testPythonInterpreterDiscovery(); print("PASS Python interpreter discovery finds a working Python 3")
+        suite.testAutomaticEngineSelectionRules(); print("PASS automatic engine selection rules")
         try reset(); try await suite.testRedirectedDownloadRecordsResolvedURLForResume(); print("PASS redirected download retains compatible chunks")
         try reset(); try await suite.testRedirectTargetMismatchRejected(); print("PASS inconsistent redirect targets rejected")
+        try reset(); try await suite.testAutomaticEngineSelectsPythonForLargeFiles(); print("PASS automatic engine selection routes large files to Python and resumes")
         try reset(); try await suite.testTemporaryFailuresRecover(); print("PASS automatic recovery for files and chunks")
         try reset(); try await suite.testRetryBudgetAndCancellation(); print("PASS retry budget and cancellation during backoff")
         try reset(); try await suite.testAdaptiveRangesAndSmallFiles(); print("PASS adaptive ranges and small-file integrity")
@@ -525,6 +878,21 @@ private func XCTAssertThrowsError<T>(_ expression: @autoclosure () throws -> T) 
             try reset()
             try await suite.testPythonLegacyCheckpointMigratesToDestinationStaging()
             print("PASS Python adopts legacy cache checkpoints after the staging move")
+            try reset()
+            try await suite.testPythonEngineHonorsProxyEnvironment()
+            print("PASS Python engine routes HTTP through the configured proxy")
+            try reset()
+            try await suite.testPythonEngineHonorsBandwidthLimit()
+            print("PASS Python engine paces downloads to the configured speed limit")
+            try reset()
+            try await suite.testPythonEngineSpeedLimitIsCombinedAcrossDownloads()
+            print("PASS Python speed limit is combined across concurrent downloads")
+            try reset()
+            try await suite.testPythonLargeFileCancellationUnblocksStalledWorker()
+            print("PASS Python large-file cancellation unblocks a header-stalled worker promptly")
+            try reset()
+            try await suite.testPythonEngineDownloadsWithEncryptedProxy()
+            print("PASS Python engine downloads HTTPS through a TLS-speaking proxy")
         }
         print("All core checks passed.")
     }

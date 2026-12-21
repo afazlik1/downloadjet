@@ -16,14 +16,20 @@ for legacy_app in "$PWD/dist/IDM.app" "$PWD/dist/Current.app"; do
     fi
 done
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-# Ship the Python download engine inside the bundle.
-cp "$PWD/Sources/DownloadCore/download_engine.py" "$app/Contents/Resources/download_engine.py"
+# The VERSION file is the single source of truth for the bundle version and
+# the Python engine's user agent.
+app_version=$(sed -n '1p' VERSION | tr -d '[:space:]')
+app_build=$(sed -n '2p' VERSION | tr -d '[:space:]')
+[[ "$app_version" =~ ^[0-9]+(\.[0-9]+)*$ && "$app_build" =~ ^[0-9]+$ ]] || { echo "VERSION file must contain a version and a build number" >&2; exit 1; }
+# Ship the Python download engine inside the bundle, stamped with the version.
+sed -E "s/^ENGINE_VERSION = .*/ENGINE_VERSION = \"$app_version\"/" \
+    "$PWD/Sources/DownloadCore/download_engine.py" > "$app/Contents/Resources/download_engine.py"
 chmod 755 "$app/Contents/Resources/download_engine.py"
 # Replace the executable by rename so an already-running process keeps its old inode.
 cp "$bin_dir/DownloadJet" "$app/Contents/MacOS/.DownloadJet.next"
 chmod 755 "$app/Contents/MacOS/.DownloadJet.next"
 mv -f "$app/Contents/MacOS/.DownloadJet.next" "$app/Contents/MacOS/DownloadJet"
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -32,8 +38,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>DownloadJet</string>
 <key>CFBundleDisplayName</key><string>DownloadJet</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.10</string>
-<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleShortVersionString</key><string>$app_version</string>
+<key>CFBundleVersion</key><string>$app_build</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>DownloadJetIcon</string>

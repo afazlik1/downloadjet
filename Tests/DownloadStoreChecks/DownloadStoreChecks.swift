@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import DownloadCore
 
 // Compile alongside the app's real store so these checks exercise its scheduler,
@@ -54,6 +55,21 @@ import DownloadCore
         precondition(!requests.contains("/range"), "Starting one download started another saved link")
         print("PASS Start Download completes only the selected saved item with exact file bytes")
 
+        // The store records a SHA-256 of each completed file in the background.
+        var checksumDeadline = Date().addingTimeInterval(10)
+        while restored.items[0].checksum == nil && Date() < checksumDeadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard let checksum = restored.items[0].checksum else { fatalError("Checksum was not recorded after completion") }
+        var hasher = SHA256()
+        hasher.update(data: expected)
+        precondition(checksum == hasher.finalize().map { String(format: "%02x", $0) }.joined(), "Recorded checksum does not match the file")
+        restored.verifyIntegrity(first.id)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        precondition(restored.items[0].error == nil, "Verification flagged an intact file")
+        precondition(restored.message?.contains("Integrity verified") == true, "Verification did not report success")
+        print("PASS completed downloads record and verify a SHA-256 checksum")
+
         restored.sampleSpeed()
         precondition(restored.totalSpeed > 0 && restored.speedHistory.last?.bytesPerSecond == restored.totalSpeed)
         precondition(restored.speeds[first.id] == restored.totalSpeed)
@@ -77,6 +93,6 @@ import DownloadCore
         precondition(final.items.count == 1 && final.items[0].status == .completed)
         final.shutdown()
         print("PASS removing a saved link persists without starting it")
-        print("All 6 download-store checks passed.")
+        print("All 7 download-store checks passed.")
     }
 }
